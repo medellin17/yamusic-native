@@ -1276,6 +1276,7 @@ impl PlayerService {
         }
         self.broadcast_queue_state();
         self.played_seconds = 0.0;
+        self.pending_seek_on_start = None;
 
         let dur = if track.duration_ms > 0 {
             Duration::from_millis(track.duration_ms)
