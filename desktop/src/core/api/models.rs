@@ -172,7 +172,7 @@ impl WaveStation {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Playlist {
     pub uid: Option<u64>,
     pub kind: Option<u64>,
@@ -435,7 +435,7 @@ pub struct FeedResult {
     pub generated_playlists: Vec<GeneratedPlaylist>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct PlaylistCover {
     #[serde(rename = "type")]
     pub cover_type: Option<String>,
@@ -446,7 +446,7 @@ pub struct PlaylistCover {
     pub custom: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct PlaylistOwner {
     pub uid: Option<u64>,
     pub login: Option<String>,
@@ -456,7 +456,7 @@ pub struct PlaylistOwner {
     pub verified: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct PlaylistItem {
     pub id: serde_json::Value,
     pub track: Option<Track>,
@@ -467,7 +467,7 @@ pub struct PlaylistItem {
     pub chart: Option<ChartInfo>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Track {
     pub id: serde_json::Value,
     pub title: String,
@@ -529,7 +529,7 @@ impl Track {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Deserialize, Clone, Default, Serialize)]
 pub struct ArtistCounts {
     #[serde(default)]
     pub tracks: u32,
@@ -539,7 +539,7 @@ pub struct ArtistCounts {
     pub also_albums: u32,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct ArtistCover {
     #[serde(rename = "type")]
     pub cover_type: Option<String>,
@@ -548,7 +548,7 @@ pub struct ArtistCover {
     pub items_uri: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Artist {
     pub id: serde_json::Value,
     #[serde(default)]
@@ -675,7 +675,7 @@ impl Artist {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Album {
     pub id: serde_json::Value,
     pub title: Option<String>,
@@ -817,13 +817,13 @@ impl LikedAlbumIdItem {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct ArtistTracksPage {
     #[serde(default)]
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct ArtistBriefInfo {
     pub artist: Option<Artist>,
     #[serde(default)]

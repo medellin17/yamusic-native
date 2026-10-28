@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Sender as StdSender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
@@ -72,6 +72,8 @@ pub enum PlayerCommand {
     RemoveFromQueue(usize),
     /// Очистить очередь воспроизведения
     ClearQueue,
+    /// Воспроизвести трек из списка предыдущих треков текущего плейлиста
+    PlayPlaylistPreviousIndex(usize),
     /// Воспроизвести конкретный трек из очереди по индексу
     PlayQueueIndex(usize),
     /// Воспроизвести трек из истории по индексу
@@ -96,6 +98,12 @@ pub enum PlayerCommand {
     CycleRepeatMode,
     /// Установить конкретный режим повтора
     SetRepeatMode(RepeatMode),
+    /// Восстановить сохраненный трек и плейлист при старте приложения (без автозапуска воспроизведения)
+    RestoreSavedState {
+        track: Track,
+        position: Duration,
+        playlist_tracks: Option<Vec<Track>>,
+    },
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -220,6 +228,7 @@ pub enum PlayerEvent {
     QueueStateUpdated {
         queue: Vec<Track>,
         history: Vec<Track>,
+        previous_tracks: Vec<Track>,
     },
     /// Ошибка при воспроизведении или загрузке
     Error(String),
@@ -267,7 +276,10 @@ pub struct PlayerService {
     is_shuffle: bool,
     repeat_mode: RepeatMode,
     current_playlist_tracks: Vec<Track>,
+    playlist_previous_tracks: Vec<Track>,
     unshuffled_queue: VecDeque<Track>,
+    last_config_save_time: Option<Instant>,
+    pending_seek_on_start: Option<Duration>,
 }
 
 impl PlayerService {
@@ -306,7 +318,10 @@ impl PlayerService {
             is_shuffle: false,
             repeat_mode: RepeatMode::Off,
             current_playlist_tracks: Vec::new(),
+            playlist_previous_tracks: Vec::new(),
             unshuffled_queue: VecDeque::new(),
+            last_config_save_time: None,
+            pending_seek_on_start: None,
         };
 
         tokio::spawn(async move {
@@ -358,6 +373,8 @@ impl PlayerService {
                     abort.abort();
                 }
                 self.queue.clear();
+                self.playlist_previous_tracks.clear();
+                self.current_playlist_tracks.clear();
                 self.last_track_id = None;
 
                 self.fetch_wave_batch().await;
@@ -387,29 +404,42 @@ impl PlayerService {
                     abort.abort();
                 }
                 self.queue.clear();
+                self.playlist_previous_tracks.clear();
+                self.current_playlist_tracks.clear();
                 self.last_track_id = None;
 
                 self.fetch_wave_batch().await;
                 self.play_next_in_queue().await;
             }
             PlayerCommand::TogglePlayPause => {
-                if self.current_track.is_none() {
+                if let Some(track) = self.current_track.clone() {
+                    if !self.is_playing && self.last_track_id.as_deref() == Some(&track.id_string()) && self.played_seconds == 0.0 && self.pending_seek_on_start.is_some() {
+                        self.play_track_directly(track).await;
+                    } else if !self.is_playing && self.last_track_id.as_deref() == Some(&track.id_string()) && self.played_seconds > 0.0 && self.pending_seek_on_start.is_some() {
+                        // Первый запуск сохраненного трека
+                        self.play_track_directly(track).await;
+                    } else {
+                        let _ = self.audio_cmd_tx.send(AudioCommand::TogglePlayPause);
+                    }
+                } else {
                     self.playback_mode = PlaybackMode::Wave;
                     let _ = self.event_tx.send(PlayerEvent::ModeChanged(PlaybackMode::Wave));
                     self.fetch_wave_batch().await;
                     self.play_next_in_queue().await;
-                } else {
-                    let _ = self.audio_cmd_tx.send(AudioCommand::TogglePlayPause);
                 }
             }
             PlayerCommand::Play => {
-                if self.current_track.is_none() {
+                if let Some(track) = self.current_track.clone() {
+                    if !self.is_playing && self.pending_seek_on_start.is_some() {
+                        self.play_track_directly(track).await;
+                    } else {
+                        let _ = self.audio_cmd_tx.send(AudioCommand::Resume);
+                    }
+                } else {
                     self.playback_mode = PlaybackMode::Wave;
                     let _ = self.event_tx.send(PlayerEvent::ModeChanged(PlaybackMode::Wave));
                     self.fetch_wave_batch().await;
                     self.play_next_in_queue().await;
-                } else {
-                    let _ = self.audio_cmd_tx.send(AudioCommand::Resume);
                 }
             }
             PlayerCommand::Pause => {
@@ -755,6 +785,7 @@ impl PlayerService {
                         abort.abort();
                     }
                     self.current_playlist_tracks = tracks.clone();
+                    self.playlist_previous_tracks = tracks.iter().take(start_index).cloned().collect();
                     self.queue.clear();
                     for track in tracks.iter().skip(start_index + 1) {
                         self.queue.push_back(track.clone());
@@ -860,9 +891,32 @@ impl PlayerService {
                     "Очередь воспроизведения очищена".to_string(),
                 ));
             }
+            PlayerCommand::PlayPlaylistPreviousIndex(idx) => {
+                if idx < self.playlist_previous_tracks.len() {
+                    let track = self.playlist_previous_tracks[idx].clone();
+                    // Сдвигаем текущий трек и последующие предыдущие в начало очереди
+                    if let Some(cur) = self.current_track.clone() {
+                        self.queue.push_front(cur);
+                    }
+                    for t in self.playlist_previous_tracks.drain((idx + 1)..).rev() {
+                        self.queue.push_front(t);
+                    }
+                    self.playlist_previous_tracks.pop(); // удаляем воспроизводимый трек
+                    self.play_track_directly(track).await;
+                }
+            }
             PlayerCommand::PlayQueueIndex(idx) => {
                 if idx < self.queue.len() {
                     let track = self.queue.remove(idx).unwrap();
+                    // Если трек выбран дальше по очереди, треки между текущим и выбранным уходят в previous_tracks
+                    if let Some(cur) = self.current_track.clone() {
+                        self.playlist_previous_tracks.push(cur);
+                    }
+                    for _ in 0..idx {
+                        if let Some(skipped) = self.queue.pop_front() {
+                            self.playlist_previous_tracks.push(skipped);
+                        }
+                    }
                     self.play_track_directly(track).await;
                 }
             }
@@ -1001,6 +1055,54 @@ impl PlayerService {
                 self.repeat_mode = mode;
                 let _ = self.event_tx.send(PlayerEvent::RepeatModeChanged(self.repeat_mode));
             }
+            PlayerCommand::RestoreSavedState {
+                track,
+                position,
+                playlist_tracks,
+            } => {
+                let dur = if track.duration_ms > 0 {
+                    Duration::from_millis(track.duration_ms)
+                } else {
+                    Duration::from_secs(180)
+                };
+                self.current_track = Some(track.clone());
+                self.last_track_id = Some(track.id_string());
+                self.played_seconds = position.as_secs_f64();
+                self.pending_seek_on_start = if position.as_secs_f64() > 2.0 {
+                    Some(position)
+                } else {
+                    None
+                };
+
+                // Если был сохранён плейлист коллекции — наполняем очередь и предыдущие треки
+                if let Some(tracks) = playlist_tracks {
+                    if let Some(start_index) = tracks.iter().position(|t| t.id_string() == track.id_string()) {
+                        self.playback_mode = PlaybackMode::Collection;
+                        let _ = self.event_tx.send(PlayerEvent::ModeChanged(PlaybackMode::Collection));
+                        self.current_playlist_tracks = tracks.clone();
+                        self.playlist_previous_tracks = tracks.iter().take(start_index).cloned().collect();
+                        self.queue.clear();
+                        for t in tracks.iter().skip(start_index + 1) {
+                            self.queue.push_back(t.clone());
+                        }
+                        self.unshuffled_queue = self.queue.clone();
+                    }
+                }
+
+                let _ = self.event_tx.send(PlayerEvent::TrackStarted {
+                    track,
+                    duration: dur,
+                });
+                let _ = self.event_tx.send(PlayerEvent::PositionUpdated(position));
+                let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged { is_playing: false });
+
+                // Если при старте очередь пуста и мы в режиме Волны — в фоне запрашиваем пачку треков Волны
+                if self.queue.is_empty() && self.playback_mode == PlaybackMode::Wave {
+                    self.fetch_wave_batch().await;
+                } else {
+                    self.broadcast_queue_state();
+                }
+            }
             PlayerCommand::InternalLikedLoaded(tracks) => {
                 self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
                 self.cached_liked_tracks = Some(tracks);
@@ -1012,7 +1114,21 @@ impl PlayerService {
         let _ = self.event_tx.send(PlayerEvent::QueueStateUpdated {
             queue: self.queue.iter().cloned().collect(),
             history: self.history.clone(),
+            previous_tracks: self.playlist_previous_tracks.clone(),
         });
+    }
+
+    fn save_current_config_state(&self) {
+        let pl_tracks = if !self.current_playlist_tracks.is_empty() {
+            Some(self.current_playlist_tracks.as_slice())
+        } else {
+            None
+        };
+        crate::core::config::save_last_track_state(
+            self.current_track.as_ref(),
+            self.played_seconds,
+            pl_tracks,
+        );
     }
 
     fn cache_track_bytes(&mut self, track_id: String, bytes: Vec<u8>) {
@@ -1111,19 +1227,7 @@ impl PlayerService {
 
         // Предварительная фоновая подгрузка при истощении очереди только в режиме Моей Волны
         if self.playback_mode == PlaybackMode::Wave && self.queue.len() <= 2 {
-            if let Some(api) = self.api_client.clone() {
-                let last_id = self.last_track_id.clone();
-                let event_tx_pre = self.event_tx.clone();
-                tokio::spawn(async move {
-                    if let Ok(more) = api.get_wave_tracks(last_id.as_deref()).await {
-                        let count = more.sequence.iter().filter(|s| s.track.is_some()).count();
-                        let _ = event_tx_pre.send(PlayerEvent::StatusChanged(format!(
-                            "Буферизировано ещё {} треков",
-                            count
-                        )));
-                    }
-                });
-            }
+            self.fetch_wave_batch().await;
         }
     }
 
@@ -1320,7 +1424,7 @@ impl PlayerService {
     }
 
     async fn restart_or_prev_track(&mut self) {
-        if self.played_seconds > 4.0 || self.history.is_empty() {
+        if self.played_seconds > 4.0 {
             // Если трек играет дольше 4 секунд — мгновенно перематываем его в 0:00 без перезагрузки
             if self.is_playing {
                 self.played_seconds = 0.0;
@@ -1328,12 +1432,28 @@ impl PlayerService {
             } else if let Some(current) = self.current_track.clone() {
                 self.play_track_directly(current).await;
             }
+        } else if !self.playlist_previous_tracks.is_empty() {
+            // 1. В режиме списка/плейлиста: воспроизводим трек выше по списку!
+            let prev = self.playlist_previous_tracks.pop().unwrap();
+            if let Some(cur) = self.current_track.take() {
+                self.queue.push_front(cur);
+            }
+            self.play_track_directly(prev).await;
         } else if let Some(prev) = self.history.pop() {
+            // 2. В режиме радио/волны: возвращаем трек из истории воспроизведения
             if let Some(cur) = self.current_track.take() {
                 self.queue.push_front(cur);
             }
             self.queue.push_front(prev);
             self.play_next_in_queue().await;
+        } else if let Some(current) = self.current_track.clone() {
+            // Если треков перед текущим нет — просто рестарт
+            if self.is_playing {
+                self.played_seconds = 0.0;
+                let _ = self.audio_cmd_tx.send(AudioCommand::Seek(Duration::ZERO));
+            } else {
+                self.play_track_directly(current).await;
+            }
         }
     }
 
@@ -1344,18 +1464,24 @@ impl PlayerService {
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: true,
                 });
+                if let Some(seek_pos) = self.pending_seek_on_start.take() {
+                    let _ = self.audio_cmd_tx.send(AudioCommand::Seek(seek_pos));
+                }
+                self.save_current_config_state();
             }
             AudioEvent::PlaybackPaused => {
                 self.is_playing = false;
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
                 });
+                self.save_current_config_state();
             }
             AudioEvent::PlaybackResumed => {
                 self.is_playing = true;
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: true,
                 });
+                self.save_current_config_state();
             }
             AudioEvent::PlaybackEnded => {
                 self.is_playing = false;
@@ -1394,6 +1520,15 @@ impl PlayerService {
             AudioEvent::PositionUpdated(pos) => {
                 self.played_seconds = pos.as_secs_f64();
                 let _ = self.event_tx.send(PlayerEvent::PositionUpdated(pos));
+
+                let should_save = match self.last_config_save_time {
+                    Some(last) => last.elapsed() >= Duration::from_secs(5),
+                    None => true,
+                };
+                if should_save {
+                    self.last_config_save_time = Some(Instant::now());
+                    self.save_current_config_state();
+                }
             }
             AudioEvent::VolumeChanged(v) => {
                 self.volume = v;

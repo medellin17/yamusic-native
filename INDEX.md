@@ -19,6 +19,7 @@ last_verified: 2026-10-21
 | [YANDEX_API_SPEC.md](YANDEX_API_SPEC.md) | Спецификация API Яндекс Музыки (Client ID, Secret Keys, алгоритмы стрима из REA) |
 | [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md) | Архитектурные инварианты, протоколы авторизации и безопасность |
 | [AGENTS.md](AGENTS.md) | Локальные правила, стек, команды и инварианты для AI-агентов |
+| [CHANGELOG.md](CHANGELOG.md) | История изменений и релизов проекта |
 | [.context/PLAN_REVIEW.md](.context/PLAN_REVIEW.md) | Отчёт стресс-тестирования плана по скиллу `plan-reviewer` |
 
 ## 💻 Команды CLI

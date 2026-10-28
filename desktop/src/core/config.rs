@@ -1,17 +1,32 @@
 use std::fs;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+use crate::core::api::Track;
 
 /// Персистентная конфигурация приложения
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppConfig {
     /// Уровень громкости (0.0..=1.0)
     pub volume: f32,
+    /// Последний воспроизводимый трек для восстановления при следующем запуске
+    #[serde(default)]
+    pub last_track: Option<Track>,
+    /// Позиция воспроизведения последнего трека в секундах
+    #[serde(default)]
+    pub last_position_secs: Option<f64>,
+    /// Треки текущей коллекции/плейлиста (если играл плейлист)
+    #[serde(default)]
+    pub last_playlist_tracks: Option<Vec<Track>>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { volume: 0.8 }
+        Self {
+            volume: 0.8,
+            last_track: None,
+            last_position_secs: None,
+            last_playlist_tracks: None,
+        }
     }
 }
 
@@ -35,6 +50,9 @@ pub fn load_config() -> AppConfig {
     let initial_volume = crate::core::auth::extract_original_volume().unwrap_or(0.8);
     let initial_config = AppConfig {
         volume: initial_volume,
+        last_track: None,
+        last_position_secs: None,
+        last_playlist_tracks: None,
     };
     save_config(&initial_config);
     initial_config
@@ -55,6 +73,23 @@ pub fn save_volume(volume: f32) {
     save_config(&config);
 }
 
+/// Сохраняет последний трек, позицию прослушивания и треки плейлиста
+pub fn save_last_track_state(
+    track: Option<&Track>,
+    position_secs: f64,
+    playlist_tracks: Option<&[Track]>,
+) {
+    let mut config = load_config();
+    config.last_track = track.cloned();
+    config.last_position_secs = if track.is_some() {
+        Some(position_secs.max(0.0))
+    } else {
+        None
+    };
+    config.last_playlist_tracks = playlist_tracks.map(|t| t.to_vec());
+    save_config(&config);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,9 +102,15 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize() {
-        let cfg = AppConfig { volume: 0.42 };
+        let cfg = AppConfig {
+            volume: 0.42,
+            last_track: None,
+            last_position_secs: Some(45.5),
+            last_playlist_tracks: None,
+        };
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!((loaded.volume - 0.42).abs() < 1e-4);
+        assert_eq!(loaded.last_position_secs, Some(45.5));
     }
 }

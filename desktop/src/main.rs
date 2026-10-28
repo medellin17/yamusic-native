@@ -108,6 +108,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (player_cmd_tx, player_event_rx) =
         PlayerService::spawn(api_client, audio_cmd_tx, audio_event_rx, initial_volume);
 
+    // Восстанавливаем последний прослушанный трек и контекст очереди из конфигурации (на паузе)
+    if let Some(last_track) = config.last_track {
+        let pos = Duration::from_secs_f64(config.last_position_secs.unwrap_or(0.0).max(0.0));
+        let _ = player_cmd_tx.send(PlayerCommand::RestoreSavedState {
+            track: last_track,
+            position: pos,
+            playlist_tracks: config.last_playlist_tracks,
+        });
+    }
+
     // CLI Smoke тест воспроизведения
     if args.len() > 1 && args[1] == "--play-smoke" {
         #[cfg(target_os = "windows")]
