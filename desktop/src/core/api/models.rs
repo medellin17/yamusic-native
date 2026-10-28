@@ -514,6 +514,35 @@ pub struct ArtistBriefInfo {
     pub playlists: Vec<Playlist>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+pub struct SearchResultBlock<T> {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(rename = "perPage", default)]
+    pub per_page: u32,
+    #[serde(default = "Vec::new")]
+    pub results: Vec<T>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SearchBestResult {
+    #[serde(rename = "type", default)]
+    pub best_type: String,
+    #[serde(default)]
+    pub result: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SearchResult {
+    pub text: Option<String>,
+    pub best: Option<SearchBestResult>,
+    pub tracks: Option<SearchResultBlock<Track>>,
+    pub artists: Option<SearchResultBlock<Artist>>,
+    pub albums: Option<SearchResultBlock<Album>>,
+    pub playlists: Option<SearchResultBlock<Playlist>>,
+}
+
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(tag = "type")]
 pub enum FeedbackEvent<'a> {

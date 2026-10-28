@@ -4,7 +4,9 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
-use crate::core::api::{Album, ArtistBriefInfo, FeedbackEvent, Playlist, Track, YandexApiClient};
+use crate::core::api::{
+    Album, ArtistBriefInfo, FeedbackEvent, Playlist, SearchResult, Track, YandexApiClient,
+};
 use crate::core::audio::worker::{AudioCommand, AudioEvent};
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ pub enum PlayerCommand {
     LoadAlbumDetails { album_id: u64 },
     /// Загрузить профиль, популярные треки и дискографию исполнителя по artist_id
     LoadArtistDetails { artist_id: u64 },
+    /// Выполнить глобальный поиск по каталогу Яндекс Музыки
+    SearchQuery { query: String },
     /// Воспроизвести список треков начиная с индекса start_index
     PlayTrackList {
         tracks: Vec<Track>,
@@ -82,6 +86,8 @@ pub enum PlayerEvent {
     },
     /// Детали и дискография исполнителя загружены
     ArtistDetailsLoaded(ArtistBriefInfo),
+    /// Результаты поиска загружены
+    SearchResultsLoaded(SearchResult),
     /// Изменен статус лайка трека
     LikeStatusChanged {
         track: Track,
@@ -400,6 +406,37 @@ impl PlayerService {
                             Err(e) => {
                                 let _ = event_tx.send(PlayerEvent::Error(format!(
                                     "Ошибка загрузки исполнителя: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::SearchQuery { query } => {
+                let trimmed = query.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                            "Поиск «{trimmed}»..."
+                        )));
+                        match api_clone.search(&trimmed).await {
+                            Ok(res) => {
+                                let tracks_cnt = res.tracks.as_ref().map(|t| t.results.len()).unwrap_or(0);
+                                let artists_cnt = res.artists.as_ref().map(|a| a.results.len()).unwrap_or(0);
+                                let albums_cnt = res.albums.as_ref().map(|al| al.results.len()).unwrap_or(0);
+                                let _ = event_tx.send(PlayerEvent::SearchResultsLoaded(res));
+                                let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                    "Найдено: {tracks_cnt} треков, {artists_cnt} артистов, {albums_cnt} альбомов"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!(
+                                    "Ошибка поиска: {e}"
                                 )));
                             }
                         }

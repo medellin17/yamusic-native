@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::core::api::{Album, ArtistBriefInfo, Playlist, Track};
+use crate::core::api::{Album, ArtistBriefInfo, Playlist, SearchResult, Track};
 use crate::core::audio::{PlaybackMode, PlayerCommand, PlayerEvent};
 use image_cache::ImageCache;
 
@@ -45,10 +45,32 @@ pub fn run_desktop_app(
     )
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 pub enum CollectionSubTab {
     Liked,
     Playlists,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Tab {
+    MyWave,
+    Search,
+    Playlists,
+    Album,
+    Artist,
+    Settings,
+}
+
+#[derive(Clone)]
+struct NavSnapshot {
+    active_tab: Tab,
+    collection_subtab: CollectionSubTab,
+    selected_playlist: Option<(Playlist, Vec<Track>)>,
+    selected_album: Option<(Album, Vec<Track>)>,
+    selected_artist: Option<ArtistBriefInfo>,
+    artist_show_all_tracks: bool,
+    search_query: String,
+    search_results: Option<SearchResult>,
 }
 
 pub struct DesktopApp {
@@ -90,7 +112,19 @@ pub struct DesktopApp {
     selected_artist: Option<ArtistBriefInfo>,
     artist_show_all_tracks: bool,
     is_loading_details: bool,
-    previous_tab: Tab,
+
+    // Стек истории навигации (Назад / Вперёд)
+    nav_back_stack: Vec<NavSnapshot>,
+    nav_forward_stack: Vec<NavSnapshot>,
+    pending_alt_nav: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    hotkey_watcher_started: bool,
+    last_alt_nav_time: Instant,
+
+    // Глобальный поиск
+    search_query: String,
+    search_results: Option<SearchResult>,
+    is_searching: bool,
+    request_search_focus: bool,
 
     // Кэш обложек альбомов
     image_cache: ImageCache,
@@ -107,13 +141,171 @@ pub struct DesktopApp {
     status_text: String,
 }
 
-#[derive(PartialEq, Clone, Copy)]
-pub enum Tab {
-    MyWave,
-    Playlists,
-    Album,
-    Artist,
-    Settings,
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct KbdLlHookStruct {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinMsg {
+    hwnd: isize,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetKeyState(vkey: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdwprocessid: *mut u32) -> u32;
+    fn SetWindowsHookExW(
+        id_hook: i32,
+        lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+        hmod: isize,
+        dw_thread_id: u32,
+    ) -> isize;
+    fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
+    fn GetMessageW(lp_msg: *mut WinMsg, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+static GLOBAL_NAV_SIGNAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(target_os = "windows")]
+static GLOBAL_EGUI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
+static HOOK_LEFT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static HOOK_RIGHT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static HOOK_UP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static HOOK_DOWN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+    if n_code >= 0 && l_param != 0 {
+        let kb = &*(l_param as *const KbdLlHookStruct);
+        let msg = w_param as u32;
+        let is_down = msg == 0x0100 || msg == 0x0104;
+        let is_up = msg == 0x0101 || msg == 0x0105;
+        let alt_down = (kb.flags & 0x20) != 0
+            || is_win_vk_down(0x12)
+            || is_win_vk_down(0xA4)
+            || is_win_vk_down(0xA5);
+
+        let is_left_vk = kb.vk_code == 0x25 || kb.vk_code == 0x64 || kb.vk_code == 0xA6;
+        let is_right_vk = kb.vk_code == 0x27 || kb.vk_code == 0x66 || kb.vk_code == 0xA7;
+        let is_up_vk = kb.vk_code == 0x26 || kb.vk_code == 0x68;
+        let is_down_vk = kb.vk_code == 0x28 || kb.vk_code == 0x62;
+
+        if is_up {
+            if is_left_vk {
+                HOOK_LEFT_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if is_right_vk {
+                HOOK_RIGHT_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if is_up_vk {
+                HOOK_UP_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if is_down_vk {
+                HOOK_DOWN_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        } else if is_down && is_current_process_foreground() {
+            if (is_left_vk && (alt_down || kb.vk_code == 0xA6))
+                && !HOOK_LEFT_HELD.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                GLOBAL_NAV_SIGNAL.store(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ctx) = GLOBAL_EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return 1;
+            }
+            if (is_right_vk && (alt_down || kb.vk_code == 0xA7))
+                && !HOOK_RIGHT_HELD.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                GLOBAL_NAV_SIGNAL.store(2, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ctx) = GLOBAL_EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return 1;
+            }
+            if (is_up_vk && alt_down)
+                && !HOOK_UP_HELD.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                GLOBAL_NAV_SIGNAL.store(3, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ctx) = GLOBAL_EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return 1;
+            }
+            if (is_down_vk && alt_down)
+                && !HOOK_DOWN_HELD.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                GLOBAL_NAV_SIGNAL.store(4, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ctx) = GLOBAL_EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(0, n_code, w_param, l_param)
+}
+
+fn is_win_vk_down(vkey: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        (GetAsyncKeyState(vkey) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = vkey;
+        false
+    }
+}
+
+fn is_win_vk_down_any(vkey: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ((GetAsyncKeyState(vkey) as u16 & 0x8000) != 0)
+            || ((GetKeyState(vkey) as u16 & 0x8000) != 0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = vkey;
+        false
+    }
+}
+
+fn is_current_process_foreground() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd == 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == std::process::id()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 impl DesktopApp {
@@ -154,7 +346,15 @@ impl DesktopApp {
             selected_artist: None,
             artist_show_all_tracks: false,
             is_loading_details: false,
-            previous_tab: Tab::MyWave,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
+            pending_alt_nav: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            hotkey_watcher_started: false,
+            last_alt_nav_time: Instant::now() - Duration::from_secs(5),
+            search_query: String::new(),
+            search_results: None,
+            is_searching: false,
+            request_search_focus: false,
             image_cache: ImageCache::new(),
             window_mode: WindowMode::Full,
             hud_anim_progress: 0.0,
@@ -166,23 +366,104 @@ impl DesktopApp {
         }
     }
 
+    fn capture_nav_snapshot(&self) -> NavSnapshot {
+        NavSnapshot {
+            active_tab: self.active_tab,
+            collection_subtab: self.collection_subtab,
+            selected_playlist: self.selected_playlist.clone(),
+            selected_album: self.selected_album.clone(),
+            selected_artist: self.selected_artist.clone(),
+            artist_show_all_tracks: self.artist_show_all_tracks,
+            search_query: self.search_query.clone(),
+            search_results: self.search_results.clone(),
+        }
+    }
+
+    fn restore_nav_snapshot(&mut self, snap: NavSnapshot) {
+        self.active_tab = snap.active_tab;
+        self.collection_subtab = snap.collection_subtab;
+        self.selected_playlist = snap.selected_playlist;
+        self.selected_album = snap.selected_album;
+        self.selected_artist = snap.selected_artist;
+        self.artist_show_all_tracks = snap.artist_show_all_tracks;
+        self.search_query = snap.search_query;
+        self.search_results = snap.search_results;
+        self.is_loading_details = false;
+        self.is_searching = false;
+    }
+
+    fn push_nav_history(&mut self) {
+        let snap = self.capture_nav_snapshot();
+        if self.nav_back_stack.len() >= 40 {
+            self.nav_back_stack.remove(0);
+        }
+        self.nav_back_stack.push(snap);
+        self.nav_forward_stack.clear();
+    }
+
+    pub fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_back_stack.pop() {
+            let current = self.capture_nav_snapshot();
+            self.nav_forward_stack.push(current);
+            self.restore_nav_snapshot(prev);
+        }
+    }
+
+    pub fn navigate_forward(&mut self) {
+        if let Some(next) = self.nav_forward_stack.pop() {
+            let current = self.capture_nav_snapshot();
+            self.nav_back_stack.push(current);
+            self.restore_nav_snapshot(next);
+        }
+    }
+
+    pub fn switch_tab(&mut self, tab: Tab) {
+        if self.active_tab != tab {
+            self.push_nav_history();
+            self.active_tab = tab;
+        }
+    }
+
+    pub fn trigger_search(&mut self) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        if self.active_tab != Tab::Search || self.search_results.is_some() {
+            self.push_nav_history();
+        }
+        self.is_searching = true;
+        self.active_tab = Tab::Search;
+        let _ = self.player_cmd_tx.send(PlayerCommand::SearchQuery { query: q });
+    }
+
     pub fn open_album(&mut self, album_id: u64) {
+        if self.active_tab == Tab::Album {
+            if let Some((alb, _)) = &self.selected_album {
+                if alb.id_u64() == Some(album_id) {
+                    return;
+                }
+            }
+        }
+        self.push_nav_history();
         self.is_loading_details = true;
         self.selected_album = None;
-        if self.active_tab != Tab::Album && self.active_tab != Tab::Artist {
-            self.previous_tab = self.active_tab;
-        }
         self.active_tab = Tab::Album;
         let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id });
     }
 
     pub fn open_artist(&mut self, artist_id: u64) {
+        if self.active_tab == Tab::Artist {
+            if let Some(info) = &self.selected_artist {
+                if info.artist.as_ref().and_then(|a| a.id_u64()) == Some(artist_id) {
+                    return;
+                }
+            }
+        }
+        self.push_nav_history();
         self.is_loading_details = true;
         self.selected_artist = None;
         self.artist_show_all_tracks = false;
-        if self.active_tab != Tab::Album && self.active_tab != Tab::Artist {
-            self.previous_tab = self.active_tab;
-        }
         self.active_tab = Tab::Artist;
         let _ = self.player_cmd_tx.send(PlayerCommand::LoadArtistDetails { artist_id });
     }
@@ -700,12 +981,17 @@ impl eframe::App for DesktopApp {
                     self.selected_artist = Some(info);
                     self.is_loading_details = false;
                 }
+                PlayerEvent::SearchResultsLoaded(res) => {
+                    self.search_results = Some(res);
+                    self.is_searching = false;
+                }
                 PlayerEvent::StatusChanged(status) => {
                     self.status_text = status;
                 }
                 PlayerEvent::Error(err) => {
                     self.status_text = format!("Ошибка: {err}");
                     self.is_loading_details = false;
+                    self.is_searching = false;
                 }
             }
         }
@@ -716,6 +1002,185 @@ impl eframe::App for DesktopApp {
                 self.switch_to_hud(ctx);
             } else {
                 self.switch_to_full(ctx);
+            }
+        }
+
+        // Запускаем фоновый поток с низкоуровневым хуком клавиатуры (WH_KEYBOARD_LL) и Win32 message loop
+        if !self.hotkey_watcher_started {
+            self.hotkey_watcher_started = true;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = GLOBAL_EGUI_CTX.set(ctx.clone());
+                std::thread::spawn(move || {
+                    unsafe {
+                        // WH_KEYBOARD_LL = 13
+                        let _hook = SetWindowsHookExW(13, ll_keyboard_proc, 0, 0);
+                        let mut msg = std::mem::zeroed::<WinMsg>();
+                        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                            // Message pump для работы WH_KEYBOARD_LL
+                        }
+                    }
+                });
+            }
+
+            // Фоновый поток GetAsyncKeyState (fallback для надежности)
+            let egui_ctx = ctx.clone();
+            let pending = self.pending_alt_nav.clone();
+            std::thread::spawn(move || {
+                let mut prev_left = false;
+                let mut prev_right = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(15));
+                    let fg = is_current_process_foreground();
+                    // VK_MENU (0x12), VK_LMENU (0xA4), VK_RMENU (0xA5)
+                    let alt = is_win_vk_down(0x12) || is_win_vk_down(0xA4) || is_win_vk_down(0xA5);
+                    // VK_LEFT (0x25), VK_NUMPAD4 (0x64), либо аппаратная клавиша VK_BROWSER_BACK (0xA6)
+                    let left = (alt && (is_win_vk_down(0x25) || is_win_vk_down(0x64))) || is_win_vk_down(0xA6);
+                    // VK_RIGHT (0x27), VK_NUMPAD6 (0x66), либо аппаратная клавиша VK_BROWSER_FORWARD (0xA7)
+                    let right = (alt && (is_win_vk_down(0x27) || is_win_vk_down(0x66))) || is_win_vk_down(0xA7);
+                    if fg {
+                        if left && !prev_left {
+                            pending.store(1, std::sync::atomic::Ordering::SeqCst);
+                            egui_ctx.request_repaint();
+                        } else if right && !prev_right {
+                            pending.store(2, std::sync::atomic::Ordering::SeqCst);
+                            egui_ctx.request_repaint();
+                        }
+                    }
+                    prev_left = left;
+                    prev_right = right;
+                }
+            });
+        }
+
+        // Глобальные горячие клавиши и боковые кнопки мыши (Назад/Вперёд, Space, Ctrl+F, перемотка)
+        let wants_kb = ctx.wants_keyboard_input();
+        let os_alt_down =
+            is_win_vk_down_any(0x12) || is_win_vk_down_any(0xA4) || is_win_vk_down_any(0xA5);
+        let any_alt = ctx.input(|i| {
+            i.modifiers.alt
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.alt
+                    )
+                })
+        }) || os_alt_down;
+
+        let pending_nav = self.pending_alt_nav.swap(0, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        let hook_nav = GLOBAL_NAV_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(target_os = "windows"))]
+        let hook_nav = 0;
+
+        let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+
+        // Точное определение нажатия стрелок из событий egui (исключая баги эмуляции Alt+стрелок в egui)
+        let mut key_event_left = false;
+        let mut key_event_right = false;
+        let mut key_event_up = false;
+        let mut key_event_down = false;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key { key, pressed: true, .. } = ev {
+                    if *key == egui::Key::ArrowLeft {
+                        key_event_left = true;
+                    } else if *key == egui::Key::ArrowRight {
+                        key_event_right = true;
+                    } else if *key == egui::Key::ArrowUp {
+                        key_event_up = true;
+                    } else if *key == egui::Key::ArrowDown {
+                        key_event_down = true;
+                    }
+                }
+            }
+        });
+        let egui_left = key_event_left || ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+        let egui_right = (key_event_right || ctx.input(|i| i.key_pressed(egui::Key::ArrowRight))) && !egui_left;
+        let egui_up = key_event_up || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+        let egui_down = (key_event_down || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) && !egui_up;
+
+        // Edge-trigger: Alt+стрелки (⬅/➡ — треки, ⬆/⬇ — вкладки меню)
+        let backspace_back = !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::Backspace));
+        let alt_left = hook_nav == 1 || pending_nav == 1 || (any_alt && egui_left);
+        let alt_right = (hook_nav == 2 || pending_nav == 2 || (any_alt && egui_right)) && !alt_left;
+        let alt_up = hook_nav == 3 || (any_alt && egui_up);
+        let alt_down = hook_nav == 4 || (any_alt && egui_down);
+
+        let mouse_back = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1));
+        let mouse_fwd = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra2));
+
+        if ctrl_f {
+            self.switch_tab(Tab::Search);
+            self.request_search_focus = true;
+        }
+
+        // 1. Переключение треков: Alt + ⬅ (Предыдущий трек) и Alt + ➡ (Следующий трек)
+        if alt_left && self.last_alt_nav_time.elapsed() > Duration::from_millis(250) {
+            self.last_alt_nav_time = Instant::now();
+            let _ = self.player_cmd_tx.send(PlayerCommand::PreviousTrack);
+        }
+        if alt_right && self.last_alt_nav_time.elapsed() > Duration::from_millis(250) {
+            self.last_alt_nav_time = Instant::now();
+            let _ = self.player_cmd_tx.send(PlayerCommand::NextTrack);
+        }
+
+        // 2. Переключение вкладок меню: Alt + ⬆ (предыдущая вкладка) и Alt + ⬇ (следующая вкладка)
+        if (alt_up || alt_down) && self.last_alt_nav_time.elapsed() > Duration::from_millis(220) {
+            self.last_alt_nav_time = Instant::now();
+            let tabs = [Tab::MyWave, Tab::Search, Tab::Playlists, Tab::Settings];
+            let current_pos = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0);
+            let next_tab = if alt_down {
+                tabs[(current_pos + 1) % tabs.len()]
+            } else {
+                tabs[(current_pos + tabs.len() - 1) % tabs.len()]
+            };
+            self.switch_tab(next_tab);
+            if next_tab == Tab::Playlists && !self.collection_loaded && !self.is_loading_collection {
+                self.is_loading_collection = true;
+                let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+            }
+        }
+
+        // 3. Навигация по истории экранов: боковые кнопки мыши (Mouse Back / Forward) или Backspace
+        if mouse_back || (backspace_back && !any_alt) {
+            self.navigate_back();
+        }
+        if mouse_fwd {
+            self.navigate_forward();
+        }
+
+        // 4. Управление воспроизведением: Space (пауза), ⬅ / ➡ без Alt (перемотка ±5с), ⬆ / ⬇ без Alt (громкость ±5%)
+        if !wants_kb && !any_alt && self.last_alt_nav_time.elapsed() > Duration::from_millis(200) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
+            }
+            if egui_left {
+                let new_sec = (self.position.as_secs_f32() - 5.0).max(0.0);
+                let new_pos = Duration::from_secs_f32(new_sec);
+                self.position = new_pos;
+                let _ = self.player_cmd_tx.send(PlayerCommand::Seek(new_pos));
+            }
+            if egui_right {
+                let total_sec = self.duration.as_secs_f32().max(1.0);
+                let new_sec = (self.position.as_secs_f32() + 5.0).min(total_sec);
+                let new_pos = Duration::from_secs_f32(new_sec);
+                self.position = new_pos;
+                let _ = self.player_cmd_tx.send(PlayerCommand::Seek(new_pos));
+            }
+            if egui_up {
+                let new_vol = (self.volume + 0.05).clamp(0.0, 1.0);
+                self.volume = new_vol;
+                let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(new_vol));
+            }
+            if egui_down {
+                let new_vol = (self.volume - 0.05).clamp(0.0, 1.0);
+                self.volume = new_vol;
+                let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(new_vol));
             }
         }
 
@@ -735,18 +1200,45 @@ impl eframe::App for DesktopApp {
             .default_width(220.0)
             .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::from_rgb(18, 19, 24)))
             .show(ctx, |ui| {
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new("Яндекс Музыка")
-                            .font(FontId::proportional(18.0))
+                            .font(FontId::proportional(17.5))
                             .color(Color32::from_rgb(255, 204, 0))
                             .strong(),
                     );
                 });
 
-                ui.add_space(30.0);
+                ui.add_space(14.0);
+
+                // Быстрое поле поиска в сайдбаре
+                let mut do_search = false;
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let edit = egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("🔍 Поиск (Ctrl+F)...")
+                        .desired_width(156.0);
+                    let resp = ui.add(edit);
+                    if (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        do_search = true;
+                    }
+                    let go_btn = egui::Button::new("➡")
+                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 35))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(26.0, 24.0));
+                    if ui.add(go_btn).on_hover_text("Найти").clicked() {
+                        do_search = true;
+                    }
+                });
+                if do_search {
+                    self.trigger_search();
+                }
+
+                ui.add_space(14.0);
 
                 let nav_item = |ui: &mut egui::Ui, name: &str, tab: Tab, current: Tab| -> bool {
                     let is_active = tab == current;
@@ -774,13 +1266,17 @@ impl eframe::App for DesktopApp {
                 };
 
                 ui.vertical(|ui| {
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     if nav_item(ui, "🌊  Моя Волна", Tab::MyWave, self.active_tab) {
-                        self.active_tab = Tab::MyWave;
+                        self.switch_tab(Tab::MyWave);
+                    }
+                    ui.add_space(6.0);
+                    if nav_item(ui, "🔍  Поиск", Tab::Search, self.active_tab) {
+                        self.switch_tab(Tab::Search);
                     }
                     ui.add_space(6.0);
                     if nav_item(ui, "🎵  Коллекция", Tab::Playlists, self.active_tab) {
-                        self.active_tab = Tab::Playlists;
+                        self.switch_tab(Tab::Playlists);
                         if !self.collection_loaded && !self.is_loading_collection {
                             self.is_loading_collection = true;
                             let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
@@ -788,7 +1284,7 @@ impl eframe::App for DesktopApp {
                     }
                     ui.add_space(6.0);
                     if nav_item(ui, "⚙️  Настройки", Tab::Settings, self.active_tab) {
-                        self.active_tab = Tab::Settings;
+                        self.switch_tab(Tab::Settings);
                     }
                 });
 
@@ -1145,6 +1641,306 @@ impl eframe::App for DesktopApp {
                             }
                         });
                     }
+                    Tab::Search => {
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Поиск в Яндекс Музыке")
+                                    .font(FontId::proportional(24.0))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            );
+                            ui.add_space(10.0);
+
+                            let mut do_search = false;
+                            ui.horizontal(|ui| {
+                                let edit = egui::TextEdit::singleline(&mut self.search_query)
+                                    .font(FontId::proportional(15.0))
+                                    .hint_text("Введите название трека, исполнителя или альбома...")
+                                    .desired_width(480.0);
+                                let resp = ui.add(edit);
+                                if self.request_search_focus {
+                                    resp.request_focus();
+                                    self.request_search_focus = false;
+                                }
+                                if (resp.lost_focus() || resp.has_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    do_search = true;
+                                }
+
+                                let search_btn = egui::Button::new(
+                                    egui::RichText::new("🔍 Найти")
+                                        .font(FontId::proportional(14.5))
+                                        .color(Color32::BLACK)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(255, 204, 0))
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(100.0, 30.0));
+
+                                if ui.add(search_btn).clicked() {
+                                    do_search = true;
+                                }
+                            });
+                            if do_search {
+                                self.trigger_search();
+                            }
+
+                            ui.add_space(14.0);
+
+                            if self.is_searching {
+                                ui.add_space(24.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    ui.spinner();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("Ищем по каталогу Яндекс Музыки...")
+                                            .font(FontId::proportional(15.0))
+                                            .color(Color32::from_rgb(255, 204, 0)),
+                                    );
+                                });
+                            } else if let Some(res) = self.search_results.clone() {
+                                let mut open_alb_id = None;
+                                let mut open_art_id = None;
+                                let mut play_track_idx = None;
+                                let mut toggle_like_track = None;
+
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        // 1. Исполнители (если найдены)
+                                        if let Some(artists_block) = &res.artists {
+                                            if !artists_block.results.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Исполнители")
+                                                        .font(FontId::proportional(18.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(8.0);
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+                                                    for (idx, art) in artists_block.results.iter().take(6).enumerate() {
+                                                        ui.push_id(("search_art", idx, art.id_u64()), |ui| {
+                                                            let card_frame = egui::Frame::none()
+                                                                .fill(Color32::from_rgb(22, 24, 31))
+                                                                .rounding(Rounding::same(10.0))
+                                                                .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+
+                                                            let card_resp = card_frame.show(ui, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    let cov_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(48.0, 48.0));
+                                                                    let mut has_cov = false;
+                                                                    if let Some(url) = art.cover_url(100) {
+                                                                        if let Some(tex) = self.image_cache.get_or_load(&url) {
+                                                                            ui.painter().image(
+                                                                                tex.id(),
+                                                                                cov_rect,
+                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                Color32::WHITE,
+                                                                            );
+                                                                            has_cov = true;
+                                                                        }
+                                                                    }
+                                                                    if !has_cov {
+                                                                        ui.painter().rect_filled(cov_rect, Rounding::same(24.0), Color32::from_rgb(35, 38, 50));
+                                                                        ui.painter().text(
+                                                                            cov_rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "🎤",
+                                                                            FontId::proportional(20.0),
+                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        );
+                                                                    }
+                                                                    ui.allocate_exact_size(Vec2::new(48.0, 48.0), egui::Sense::hover());
+                                                                    ui.add_space(10.0);
+
+                                                                    ui.vertical(|ui| {
+                                                                        ui.set_width(140.0);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(&art.name)
+                                                                                    .font(FontId::proportional(14.0))
+                                                                                    .color(Color32::WHITE)
+                                                                                    .strong(),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        let genre = art.genres.first().map(|s| s.as_str()).unwrap_or("Исполнитель");
+                                                                        ui.label(
+                                                                            egui::RichText::new(genre)
+                                                                                .font(FontId::proportional(11.5))
+                                                                                .color(Color32::from_rgb(140, 145, 160)),
+                                                                        );
+                                                                    });
+                                                                });
+                                                            });
+
+                                                            let click_resp = card_resp.response.interact(egui::Sense::click());
+                                                            if click_resp.hovered() {
+                                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                            }
+                                                            if click_resp.clicked() {
+                                                                if let Some(id) = art.id_u64() {
+                                                                    open_art_id = Some(id);
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(18.0);
+                                            }
+                                        }
+
+                                        // 2. Треки (если найдены)
+                                        if let Some(tracks_block) = &res.tracks {
+                                            if !tracks_block.results.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Треки ({})", tracks_block.results.len()))
+                                                        .font(FontId::proportional(18.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(8.0);
+
+                                                for (i, track) in tracks_block.results.iter().enumerate() {
+                                                    let (play_clicked, like_clicked, clicked_alb, clicked_art) =
+                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                    if like_clicked {
+                                                        toggle_like_track = Some(track.clone());
+                                                    }
+                                                    if let Some(alb_id) = clicked_alb {
+                                                        open_alb_id = Some(alb_id);
+                                                    }
+                                                    if let Some(art_id) = clicked_art {
+                                                        open_art_id = Some(art_id);
+                                                    }
+                                                    if play_clicked {
+                                                        play_track_idx = Some(i);
+                                                    }
+                                                }
+                                                ui.add_space(18.0);
+                                            }
+                                        }
+
+                                        // 3. Альбомы (если найдены)
+                                        if let Some(albums_block) = &res.albums {
+                                            if !albums_block.results.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Альбомы")
+                                                        .font(FontId::proportional(18.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(8.0);
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+                                                    for (idx, alb) in albums_block.results.iter().take(10).enumerate() {
+                                                        ui.push_id(("search_alb", idx, alb.id_u64()), |ui| {
+                                                            let card_w = 150.0;
+                                                            let card_h = 200.0;
+                                                            let card_frame = egui::Frame::none()
+                                                                .fill(Color32::from_rgb(22, 24, 31))
+                                                                .rounding(Rounding::same(10.0))
+                                                                .inner_margin(egui::Margin::same(10.0));
+
+                                                            let card_resp = card_frame.show(ui, |ui| {
+                                                                ui.set_width(card_w);
+                                                                ui.set_min_height(card_h);
+                                                                ui.vertical(|ui| {
+                                                                    let cov_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(130.0, 130.0));
+                                                                    let mut has_cov = false;
+                                                                    if let Some(url) = alb.cover_url(200) {
+                                                                        if let Some(tex) = self.image_cache.get_or_load(&url) {
+                                                                            ui.painter().image(
+                                                                                tex.id(),
+                                                                                cov_rect,
+                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                Color32::WHITE,
+                                                                            );
+                                                                            has_cov = true;
+                                                                        }
+                                                                    }
+                                                                    if !has_cov {
+                                                                        ui.painter().rect_filled(cov_rect, Rounding::same(8.0), Color32::from_rgb(35, 38, 50));
+                                                                        ui.painter().text(
+                                                                            cov_rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "💿",
+                                                                            FontId::proportional(32.0),
+                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        );
+                                                                    }
+                                                                    ui.allocate_exact_size(Vec2::new(130.0, 130.0), egui::Sense::hover());
+
+                                                                    ui.add_space(6.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(alb.title_or_default())
+                                                                                .font(FontId::proportional(13.0))
+                                                                                .color(Color32::WHITE)
+                                                                                .strong(),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(alb.artist_names())
+                                                                                .font(FontId::proportional(11.5))
+                                                                                .color(Color32::from_rgb(140, 145, 160)),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                });
+                                                            });
+
+                                                            let click_resp = card_resp.response.interact(egui::Sense::click());
+                                                            if click_resp.hovered() {
+                                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                            }
+                                                            if click_resp.clicked() {
+                                                                if let Some(id) = alb.id_u64() {
+                                                                    open_alb_id = Some(id);
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(16.0);
+                                            }
+                                        }
+                                    });
+
+                                if let Some(t) = toggle_like_track {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                }
+                                if let Some(alb_id) = open_alb_id {
+                                    self.open_album(alb_id);
+                                }
+                                if let Some(art_id) = open_art_id {
+                                    self.open_artist(art_id);
+                                }
+                                if let Some(idx) = play_track_idx {
+                                    if let Some(tracks_block) = &res.tracks {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                            tracks: tracks_block.results.clone(),
+                                            start_index: idx,
+                                        });
+                                    }
+                                }
+                            } else {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    egui::RichText::new("Введите запрос выше или в боковой панели, чтобы найти любимые треки, артистов и альбомы.")
+                                        .color(Color32::from_rgb(140, 145, 160)),
+                                );
+                            }
+                        });
+                    }
                     Tab::Playlists => {
                         ui.vertical(|ui| {
                             ui.add_space(4.0);
@@ -1170,6 +1966,9 @@ impl eframe::App for DesktopApp {
                                 .min_size(Vec2::new(140.0, 32.0));
 
                                 if ui.add(liked_btn).clicked() {
+                                    if self.collection_subtab != CollectionSubTab::Liked || self.selected_playlist.is_some() {
+                                        self.push_nav_history();
+                                    }
                                     self.collection_subtab = CollectionSubTab::Liked;
                                     self.selected_playlist = None;
                                     if !self.collection_loaded && !self.is_loading_collection {
@@ -1199,6 +1998,9 @@ impl eframe::App for DesktopApp {
                                 .min_size(Vec2::new(140.0, 32.0));
 
                                 if ui.add(pl_btn).clicked() {
+                                    if self.collection_subtab != CollectionSubTab::Playlists {
+                                        self.push_nav_history();
+                                    }
                                     self.collection_subtab = CollectionSubTab::Playlists;
                                     if !self.playlists_loaded && !self.is_loading_playlists {
                                         self.is_loading_playlists = true;
@@ -1498,7 +2300,11 @@ impl eframe::App for DesktopApp {
                                     }
 
                                     if close_playlist {
-                                        self.selected_playlist = None;
+                                        if !self.nav_back_stack.is_empty() {
+                                            self.navigate_back();
+                                        } else {
+                                            self.selected_playlist = None;
+                                        }
                                     }
 
                                     if self.selected_playlist.is_none() {
@@ -1611,6 +2417,7 @@ impl eframe::App for DesktopApp {
                                                 });
 
                                             if let Some(kind) = open_kind {
+                                                self.push_nav_history();
                                                 self.is_loading_playlist_details = true;
                                                 let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
                                             }
@@ -1624,7 +2431,11 @@ impl eframe::App for DesktopApp {
                         ui.vertical(|ui| {
                             ui.add_space(4.0);
                             if ui.button(egui::RichText::new("⬅ Назад").font(FontId::proportional(14.0))).clicked() {
-                                self.active_tab = self.previous_tab;
+                                if !self.nav_back_stack.is_empty() {
+                                    self.navigate_back();
+                                } else {
+                                    self.active_tab = Tab::MyWave;
+                                }
                             }
                             ui.add_space(10.0);
 
@@ -1816,7 +2627,11 @@ impl eframe::App for DesktopApp {
                         ui.vertical(|ui| {
                             ui.add_space(4.0);
                             if ui.button(egui::RichText::new("⬅ Назад").font(FontId::proportional(14.0))).clicked() {
-                                self.active_tab = self.previous_tab;
+                                if !self.nav_back_stack.is_empty() {
+                                    self.navigate_back();
+                                } else {
+                                    self.active_tab = Tab::MyWave;
+                                }
                             }
                             ui.add_space(10.0);
 
@@ -1947,7 +2762,10 @@ impl eframe::App for DesktopApp {
                                     .min_size(Vec2::new(155.0, 30.0));
 
                                     if ui.add(overview_btn).clicked() {
-                                        self.artist_show_all_tracks = false;
+                                        if self.artist_show_all_tracks {
+                                            self.push_nav_history();
+                                            self.artist_show_all_tracks = false;
+                                        }
                                     }
 
                                     ui.add_space(8.0);
@@ -1971,7 +2789,10 @@ impl eframe::App for DesktopApp {
                                     .min_size(Vec2::new(155.0, 30.0));
 
                                     if ui.add(all_tracks_btn).clicked() {
-                                        self.artist_show_all_tracks = true;
+                                        if !self.artist_show_all_tracks {
+                                            self.push_nav_history();
+                                            self.artist_show_all_tracks = true;
+                                        }
                                     }
                                 });
 
@@ -2053,7 +2874,10 @@ impl eframe::App for DesktopApp {
                                                         .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 24))
                                                         .rounding(Rounding::same(6.0));
                                                         if ui.add(show_all_btn).clicked() {
-                                                            self.artist_show_all_tracks = true;
+                                                            if !self.artist_show_all_tracks {
+                                                                self.push_nav_history();
+                                                                self.artist_show_all_tracks = true;
+                                                            }
                                                         }
                                                     }
                                                 });

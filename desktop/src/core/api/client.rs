@@ -5,7 +5,8 @@ use reqwest::Client;
 
 use super::models::{
     AccountStatus, AlbumWithTracks, ApiResponse, ArtistBriefInfo, ArtistTracksPage,
-    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, Playlist, StationTracksResult, Track,
+    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, Playlist, SearchResult, StationTracksResult,
+    Track,
 };
 
 pub const DEFAULT_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
@@ -238,6 +239,34 @@ impl YandexApiClient {
         let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
         Ok(())
     }
+
+    /// Выполняет поиск по каталогу Яндекс Музыки (лучший результат, треки, артисты, альбомы, плейлисты)
+    /// GET /search?text={query}&type=all&page=0&nocorrect=false
+    /// Десериализует через промежуточный `serde_json::Value`, так как эндпоинт `/search` Яндекс Музыки
+    /// возвращает дублирующийся ключ `"albums"` внутри одного и того же JSON-объекта `Track`.
+    pub async fn search(&self, query: &str) -> Result<SearchResult, ApiError> {
+        let url = format!("{BASE_URL}/search");
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[
+                ("text", query),
+                ("type", "all"),
+                ("page", "0"),
+                ("nocorrect", "false"),
+            ])
+            .send()
+            .await?
+            .error_for_status()?;
+        let val: serde_json::Value = resp.json().await?;
+        let result_val = val
+            .get("result")
+            .cloned()
+            .ok_or_else(|| ApiError::Format("Missing 'result' in /search response".to_string()))?;
+        let res: SearchResult = serde_json::from_value(result_val)
+            .map_err(|e| ApiError::Format(format!("Ошибка разбора результатов поиска: {e}")))?;
+        Ok(res)
+    }
 }
 
 /// Вычисляет подписанный URL аудиопотока по спецификации Яндекс Музыки
@@ -343,4 +372,59 @@ mod tests {
         assert_eq!(resolved[0], ("Artist One".to_string(), Some(111)));
         assert_eq!(resolved[1], ("Artist Two".to_string(), Some(222)));
     }
+
+    #[test]
+    fn test_search_result_deserialization() {
+        let json = r#"{
+            "text": "oxxxymiron",
+            "best": {
+                "type": "artist",
+                "result": {"id": 249991, "name": "Oxxxymiron"}
+            },
+            "tracks": {
+                "total": 120,
+                "perPage": 20,
+                "results": [
+                    {"id": 36781029, "title": "KONSTRUKT", "durationMs": 405000, "artists": [{"id": 249991, "name": "Oxxxymiron"}]}
+                ]
+            },
+            "artists": {
+                "total": 1,
+                "perPage": 10,
+                "results": [
+                    {"id": 249991, "name": "Oxxxymiron", "genres": ["rusrap"]}
+                ]
+            },
+            "albums": {
+                "total": 15,
+                "perPage": 10,
+                "results": [
+                    {"id": 2917265, "title": "ГОРГОРОД", "year": 2015, "trackCount": 11}
+                ]
+            }
+        }"#;
+        let res: SearchResult = serde_json::from_str(json).expect("Failed to parse SearchResult");
+        assert_eq!(res.text.as_deref(), Some("oxxxymiron"));
+        assert_eq!(res.tracks.as_ref().map(|t| t.results.len()), Some(1));
+        assert_eq!(res.artists.as_ref().map(|a| a.results.len()), Some(1));
+        assert_eq!(res.albums.as_ref().map(|al| al.results.len()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_live_search() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token);
+            let res = client.search("oxxxymiron").await;
+            println!(
+                "LIVE SEARCH RESULT: {:?}",
+                res.as_ref().map(|r| (
+                    r.tracks.as_ref().map(|t| t.results.len()),
+                    r.artists.as_ref().map(|a| a.results.len()),
+                    r.albums.as_ref().map(|al| al.results.len()),
+                ))
+            );
+            assert!(res.is_ok(), "Live search failed: {:?}", res.err());
+        }
+    }
 }
+
