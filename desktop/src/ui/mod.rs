@@ -157,6 +157,8 @@ pub struct DesktopApp {
     smtc: Option<crate::core::smtc::SmtcService>,
     smtc_cover_tx: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
     smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
+    #[cfg(target_os = "windows")]
+    tray: Option<crate::core::tray::TrayService>,
 }
 
 #[cfg(target_os = "windows")]
@@ -195,7 +197,7 @@ extern "system" {
         dw_thread_id: u32,
     ) -> isize;
     fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
-    fn GetMessageW(lp_msg: *mut WinMsg, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn GetMessageW(lp_msg: *mut std::ffi::c_void, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
 }
 
 #[cfg(target_os = "windows")]
@@ -392,6 +394,8 @@ impl DesktopApp {
             smtc: None,
             smtc_cover_tx,
             smtc_cover_rx,
+            #[cfg(target_os = "windows")]
+            tray: None,
         }
     }
 
@@ -948,27 +952,63 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // Инициализация Windows SMTC при первом появлении окна
+        // Инициализация Windows SMTC и системного трея при первом появлении окна
         #[cfg(target_os = "windows")]
-        if self.smtc.is_none() {
+        if self.smtc.is_none() || self.tray.is_none() {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(handle) = frame.window_handle() {
                 if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
-                    match crate::core::smtc::SmtcService::new(hwnd, self.player_cmd_tx.clone()) {
-                        Ok(mut smtc) => {
-                            println!("[OK] Windows SMTC (System Media Transport Controls) успешно подключен.");
-                            if let Some(track) = &self.current_track {
-                                smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
-                                smtc.set_playback(self.is_playing, self.position);
+                    let hwnd_ptr = win32.hwnd.get() as *mut std::ffi::c_void;
+                    let app_hwnd_isize = win32.hwnd.get() as isize;
+
+                    if self.smtc.is_none() {
+                        match crate::core::smtc::SmtcService::new(hwnd_ptr, self.player_cmd_tx.clone()) {
+                            Ok(mut smtc) => {
+                                println!("[OK] Windows SMTC (System Media Transport Controls) успешно подключен.");
+                                if let Some(track) = &self.current_track {
+                                    smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
+                                    smtc.set_playback(self.is_playing, self.position);
+                                }
+                                self.smtc = Some(smtc);
                             }
-                            self.smtc = Some(smtc);
+                            Err(e) => {
+                                eprintln!("[WARN] Не удалось инициализировать SMTC: {e}");
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("[WARN] Не удалось инициализировать SMTC: {e}");
+                    }
+
+                    if self.tray.is_none() {
+                        match crate::core::tray::TrayService::new(
+                            app_hwnd_isize,
+                            ctx.clone(),
+                            self.player_cmd_tx.clone(),
+                        ) {
+                            Ok(tray) => {
+                                println!("[OK] Системный трей Windows (Tray Icon) успешно активирован.");
+                                tray.update_tooltip(&format!("{} • {}", self.current_title, self.current_artist));
+                                self.tray = Some(tray);
+                            }
+                            Err(e) => {
+                                eprintln!("[WARN] Не удалось инициализировать системный трей: {e}");
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Обработка нажатия на крестик [X]:
+        // Если музыка играет — сворачиваем в системный трей, продолжая играть.
+        // Если музыка на паузе / остановлена — закрываем приложение полностью.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.is_playing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                #[cfg(target_os = "windows")]
+                if let Some(tray) = &self.tray {
+                    tray.hide_window();
+                }
+                #[cfg(not(target_os = "windows"))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
 
@@ -1001,6 +1041,11 @@ impl eframe::App for DesktopApp {
                     #[cfg(target_os = "windows")]
                     if let Some(smtc) = &mut self.smtc {
                         smtc.set_track(&track, duration, Some(self.smtc_cover_tx.clone()));
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    if let Some(tray) = &self.tray {
+                        tray.update_tooltip(&format!("{} • {}", self.current_title, self.current_artist));
                     }
                 }
                 PlayerEvent::LikedTracksLoaded(tracks) => {
@@ -1100,7 +1145,7 @@ impl eframe::App for DesktopApp {
                         // WH_KEYBOARD_LL = 13
                         let _hook = SetWindowsHookExW(13, ll_keyboard_proc, 0, 0);
                         let mut msg = std::mem::zeroed::<WinMsg>();
-                        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                        while GetMessageW((&mut msg as *mut WinMsg) as *mut std::ffi::c_void, 0, 0, 0) > 0 {
                             // Message pump для работы WH_KEYBOARD_LL
                         }
                     }
@@ -1579,7 +1624,7 @@ impl eframe::App for DesktopApp {
                         });
                     });
 
-                    // Правый блок: кнопка переключения в HUD + слайдер громкости
+                    // Правый блок: кнопка переключения в HUD + кнопка сворачивания в трей + слайдер громкости
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(20.0);
 
@@ -1595,6 +1640,26 @@ impl eframe::App for DesktopApp {
 
                         if ui.add(hud_btn).on_hover_text("Компактный мини-плеер Always-On-Top (F11)").clicked() {
                             self.switch_to_hud(ctx);
+                        }
+
+                        ui.add_space(8.0);
+
+                        let tray_btn = egui::Button::new(
+                            egui::RichText::new("📥 В трей")
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgb(170, 175, 190)),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(68.0, 26.0));
+
+                        if ui.add(tray_btn).on_hover_text("Свернуть окно в системный трей Windows (музыка продолжит играть)").clicked() {
+                            #[cfg(target_os = "windows")]
+                            if let Some(tray) = &self.tray {
+                                tray.hide_window();
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
 
                         ui.add_space(14.0);
