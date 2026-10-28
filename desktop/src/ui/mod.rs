@@ -134,6 +134,8 @@ pub struct DesktopApp {
     hud_anim_progress: f32,
     hud_last_hover_time: Instant,
     hud_is_hovered: bool,
+    hud_volume_toast: Option<Instant>,
+    saved_unmute_volume: f32,
     yandex_icon_texture: Option<TextureHandle>,
 
     // Активный раздел
@@ -360,6 +362,8 @@ impl DesktopApp {
             hud_anim_progress: 0.0,
             hud_last_hover_time: Instant::now() - Duration::from_secs(5),
             hud_is_hovered: false,
+            hud_volume_toast: None,
+            saved_unmute_volume: if initial_volume > 0.05 { initial_volume } else { 0.7 },
             yandex_icon_texture: None,
             active_tab: Tab::MyWave,
             status_text: "Синхронизация библиотеки...".to_string(),
@@ -476,6 +480,7 @@ impl DesktopApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(380.0, 74.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     pub fn switch_to_full(&mut self, ctx: &egui::Context) {
@@ -1173,14 +1178,18 @@ impl eframe::App for DesktopApp {
                 let _ = self.player_cmd_tx.send(PlayerCommand::Seek(new_pos));
             }
             if egui_up {
-                let new_vol = (self.volume + 0.05).clamp(0.0, 1.0);
+                let new_vol = ((self.volume + 0.05) * 100.0).round() / 100.0;
+                let new_vol = new_vol.clamp(0.0, 1.0);
                 self.volume = new_vol;
                 let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(new_vol));
+                self.hud_volume_toast = Some(Instant::now());
             }
             if egui_down {
-                let new_vol = (self.volume - 0.05).clamp(0.0, 1.0);
+                let new_vol = ((self.volume - 0.05) * 100.0).round() / 100.0;
+                let new_vol = new_vol.clamp(0.0, 1.0);
                 self.volume = new_vol;
                 let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(new_vol));
+                self.hud_volume_toast = Some(Instant::now());
             }
         }
 
@@ -1516,11 +1525,40 @@ impl eframe::App for DesktopApp {
                             let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(vol));
                         }
 
-                        ui.label(
-                            egui::RichText::new("🔊")
+                        let vol_pct = (self.volume * 100.0).round() as u32;
+                        let vol_icon = if self.volume == 0.0 {
+                            "🔇"
+                        } else if self.volume < 0.35 {
+                            "🔈"
+                        } else if self.volume < 0.70 {
+                            "🔉"
+                        } else {
+                            "🔊"
+                        };
+                        let mute_btn = egui::Button::new(
+                            egui::RichText::new(vol_icon)
                                 .font(FontId::proportional(14.0))
-                                .color(Color32::from_rgb(180, 185, 200)),
-                        );
+                                .color(if self.volume == 0.0 {
+                                    Color32::from_rgb(230, 80, 80)
+                                } else {
+                                    Color32::from_rgb(180, 185, 200)
+                                }),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .frame(false);
+                        if ui.add(mute_btn).on_hover_text(format!("Громкость: {vol_pct}%\n(клик: без звука)")).clicked() {
+                            if self.volume > 0.0 {
+                                self.saved_unmute_volume = self.volume;
+                                self.volume = 0.0;
+                            } else {
+                                self.volume = if self.saved_unmute_volume > 0.05 {
+                                    self.saved_unmute_volume
+                                } else {
+                                    0.7
+                                };
+                            }
+                            let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(self.volume));
+                        }
                     });
 
                     if let Some(alb_id) = open_player_album {
@@ -3069,11 +3107,70 @@ impl DesktopApp {
 
         // Отслеживание наведения мыши и перетаскивания (Drag)
         let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
-        self.hud_is_hovered = mouse_pos.map_or(false, |pos| card_rect.contains(pos));
+        self.hud_is_hovered = mouse_pos.map_or(false, |pos| card_rect.expand(6.0).contains(pos));
+
+        // Регулировка громкости колесиком мыши при наведении на капсулу HUD (строго дискретные события без smooth-затухания)
+        let wheel_notches = ctx.input(|i| {
+            let mut notches = 0.0_f32;
+            for ev in &i.events {
+                if let egui::Event::MouseWheel { delta, unit, .. } = ev {
+                    match unit {
+                        egui::MouseWheelUnit::Line => {
+                            notches += delta.y;
+                        }
+                        egui::MouseWheelUnit::Point => {
+                            notches += delta.y / 35.0;
+                        }
+                        egui::MouseWheelUnit::Page => {
+                            notches += delta.y * 3.0;
+                        }
+                    }
+                }
+            }
+            if notches == 0.0 && i.raw_scroll_delta.y.abs() > 0.1 {
+                notches = if i.raw_scroll_delta.y.abs() >= 20.0 {
+                    (i.raw_scroll_delta.y / 50.0).round().clamp(-3.0, 3.0)
+                } else {
+                    i.raw_scroll_delta.y.signum()
+                };
+            }
+            notches
+        });
+
+        if self.hud_is_hovered && wheel_notches.abs() > 0.01 {
+            let delta = (wheel_notches * 0.05).clamp(-0.25, 0.25);
+            let raw_vol = (self.volume + delta).clamp(0.0, 1.0);
+            let new_vol = (raw_vol * 100.0).round() / 100.0;
+            if (new_vol - self.volume).abs() > 0.001 {
+                self.volume = new_vol;
+                let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(new_vol));
+                self.hud_volume_toast = Some(Instant::now());
+                ctx.request_repaint();
+            }
+        }
 
         if self.hud_is_hovered && ctx.input(|i| i.pointer.primary_down() && i.pointer.delta().length() > 0.5) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+
+        // Анимация затухания индикатора громкости (1.4 сек: 0.9 сек стабильно, 0.5 сек фейд)
+        let (show_vol_toast, vol_toast_alpha) = if let Some(t) = self.hud_volume_toast {
+            let el = t.elapsed().as_secs_f32();
+            if el < 1.4 {
+                ctx.request_repaint();
+                let a = if el < 0.9 {
+                    1.0
+                } else {
+                    ((1.4 - el) / 0.5).clamp(0.0, 1.0)
+                };
+                (true, a)
+            } else {
+                self.hud_volume_toast = None;
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
+        };
 
         let mut switch_back = false;
 
@@ -3118,33 +3215,69 @@ impl DesktopApp {
             ui.set_clip_rect(card_rect);
 
             if self.hud_anim_progress < 0.25 {
-                // === СОСТОЯНИЕ ПОКОЯ: ИКОНКА ЯНДЕКС МУЗЫКИ ===
+                // === СОСТОЯНИЕ ПОКОЯ: ИКОНКА ЯНДЕКС МУЗЫКИ / ИНДИКАТОР ГРОМКОСТИ ===
                 let icon_fade = (1.0 - self.hud_anim_progress / 0.25).clamp(0.0, 1.0);
                 let icon_alpha_u8 = (icon_fade * 255.0) as u8;
-                let icon_size = Vec2::new(38.0, 38.0);
-                let icon_rect = Rect::from_center_size(card_rect.center(), icon_size);
 
-                if let Some(tex) = &self.yandex_icon_texture {
-                    ui.painter().image(
-                        tex.id(),
-                        icon_rect,
-                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha(icon_alpha_u8),
+                if show_vol_toast && vol_toast_alpha > 0.05 {
+                    let vol_pct = (self.volume * 100.0).round() as u32;
+                    let vol_icon = if self.volume == 0.0 {
+                        "🔇"
+                    } else if self.volume < 0.35 {
+                        "🔈"
+                    } else if self.volume < 0.70 {
+                        "🔉"
+                    } else {
+                        "🔊"
+                    };
+                    let center = card_rect.center();
+                    ui.painter().text(
+                        Pos2::new(center.x, center.y - 7.5),
+                        egui::Align2::CENTER_CENTER,
+                        vol_icon,
+                        FontId::proportional(16.0),
+                        Color32::from_white_alpha((vol_toast_alpha * 240.0) as u8),
+                    );
+                    ui.painter().text(
+                        Pos2::new(center.x, center.y + 9.5),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{vol_pct}%"),
+                        FontId::proportional(12.0),
+                        Color32::from_rgba_unmultiplied(255, 204, 0, (vol_toast_alpha * 255.0) as u8),
                     );
                 } else {
-                    ui.painter().text(
-                        card_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "☀️",
-                        FontId::proportional(26.0),
-                        Color32::from_rgb(255, 204, 0),
-                    );
+                    let icon_size = Vec2::new(38.0, 38.0);
+                    let icon_rect = Rect::from_center_size(card_rect.center(), icon_size);
+
+                    if let Some(tex) = &self.yandex_icon_texture {
+                        ui.painter().image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::from_white_alpha(icon_alpha_u8),
+                        );
+                    } else {
+                        ui.painter().text(
+                            card_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "☀️",
+                            FontId::proportional(26.0),
+                            Color32::from_rgb(255, 204, 0),
+                        );
+                    }
                 }
 
                 // Индикатор статуса воспроизведения (пилюля под иконкой)
                 let pill_center = Pos2::new(card_rect.center().x, card_rect.max.y + 5.5);
-                let pill_rect = Rect::from_center_size(pill_center, Vec2::new(14.0, 3.5));
-                let pill_color = if self.is_playing {
+                let pill_w = if show_vol_toast && vol_toast_alpha > 0.05 {
+                    (22.0 * self.volume).max(4.0)
+                } else {
+                    14.0
+                };
+                let pill_rect = Rect::from_center_size(pill_center, Vec2::new(pill_w, 3.5));
+                let pill_color = if show_vol_toast && vol_toast_alpha > 0.05 {
+                    Color32::from_rgba_unmultiplied(255, 204, 0, (vol_toast_alpha * 255.0) as u8)
+                } else if self.is_playing {
                     Color32::from_rgb(255, 204, 0)
                 } else {
                     Color32::from_rgba_unmultiplied(90, 95, 110, icon_alpha_u8.min(160))
@@ -3290,6 +3423,34 @@ impl DesktopApp {
                         }
                     });
                 });
+            }
+
+            // 4. Тонкая светящаяся полоса уровня громкости при регулировке (Volume Bar)
+            if show_vol_toast && vol_toast_alpha > 0.02 {
+                let bar_margin = 22.0;
+                let bar_w = (card_rect.width() - bar_margin * 2.0).max(10.0);
+                let bar_y = card_rect.max.y - 4.5;
+                let bar_h = 2.5;
+                let bar_bg_rect = Rect::from_min_size(
+                    Pos2::new(card_rect.min.x + bar_margin, bar_y),
+                    Vec2::new(bar_w, bar_h),
+                );
+
+                ui.painter().rect_filled(
+                    bar_bg_rect,
+                    Rounding::same(1.25),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (40.0 * vol_toast_alpha) as u8),
+                );
+
+                let fill_w = (bar_w * self.volume).clamp(0.0, bar_w);
+                if fill_w > 0.5 {
+                    let bar_fill_rect = Rect::from_min_size(bar_bg_rect.min, Vec2::new(fill_w, bar_h));
+                    ui.painter().rect_filled(
+                        bar_fill_rect,
+                        Rounding::same(1.25),
+                        Color32::from_rgba_unmultiplied(255, 204, 0, (235.0 * vol_toast_alpha) as u8),
+                    );
+                }
             }
         });
 
