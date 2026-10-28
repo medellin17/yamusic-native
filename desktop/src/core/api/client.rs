@@ -1,0 +1,346 @@
+use std::time::Duration;
+use md5::{Digest, Md5};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+use reqwest::Client;
+
+use super::models::{
+    AccountStatus, AlbumWithTracks, ApiResponse, ArtistBriefInfo, ArtistTracksPage,
+    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, Playlist, StationTracksResult, Track,
+};
+
+pub const DEFAULT_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
+const BASE_URL: &str = "https://api.music.yandex.net";
+const APP_USER_AGENT: &str = "YandexMusic/2024.08.1 (Windows NT 10.0; Win64; x64)";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("Сетевая ошибка: {0}")]
+    Network(#[from] reqwest::Error),
+    #[error("Ошибка парсинга XML: {0}")]
+    Xml(#[from] quick_xml::DeError),
+    #[error("Ошибка формата данных: {0}")]
+    Format(String),
+    #[error("Ошибка API: {0}")]
+    Api(String),
+}
+
+impl ApiError {
+    /// Проверяет, является ли ошибка признаком недействительного/протухшего токена (401/403)
+    pub fn is_auth_error(&self) -> bool {
+        match self {
+            ApiError::Network(err) => {
+                err.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+                    || err.status() == Some(reqwest::StatusCode::FORBIDDEN)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct YandexApiClient {
+    client: Client,
+    pub token: String,
+}
+
+impl YandexApiClient {
+    pub fn new(token: String) -> Self {
+        let mut headers = HeaderMap::new();
+        let auth_val = format!("OAuth {}", token.trim());
+        if let Ok(hv) = HeaderValue::from_str(&auth_val) {
+            headers.insert(AUTHORIZATION, hv);
+        }
+        headers.insert(USER_AGENT, HeaderValue::from_static(APP_USER_AGENT));
+
+        let client = Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(7))
+            .build()
+            .expect("Failed to create reqwest client");
+
+        Self { client, token }
+    }
+
+    /// Проверяет статус аккаунта и наличие подписки Яндекс Плюс
+    pub async fn get_account_status(&self) -> Result<AccountStatus, ApiError> {
+        let url = format!("{BASE_URL}/account/status");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<AccountStatus> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает список всех плейлистов пользователя (без треков)
+    /// GET /users/{uid}/playlists/list
+    pub async fn get_user_playlists(&self, uid: u64) -> Result<Vec<Playlist>, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/playlists/list");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<Vec<Playlist>> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает метаданные и треки конкретного плейлиста пользователя по его kind
+    /// GET /users/{uid}/playlists/{kind}?rich-tracks=true
+    pub async fn get_playlist_by_kind(&self, uid: u64, kind: u64) -> Result<Playlist, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/playlists/{kind}");
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("rich-tracks", "true")])
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: ApiResponse<Playlist> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает треки конкретного плейлиста
+    pub async fn get_playlist_tracks(&self, uid: u64, kind: u64) -> Result<Vec<Track>, ApiError> {
+        let playlist = self.get_playlist_by_kind(uid, kind).await?;
+        Ok(playlist.into_tracks())
+    }
+
+    /// Получает список любимых треков пользователя (плейлист 3 "Мне нравится")
+    pub async fn get_liked_tracks(&self, uid: u64) -> Result<Vec<Track>, ApiError> {
+        self.get_playlist_tracks(uid, 3).await
+    }
+
+    /// Получает метаданные альбома с полным списком треков по всем дискам (`volumes`)
+    /// GET /albums/{album_id}/with-tracks
+    pub async fn get_album_with_tracks(&self, album_id: u64) -> Result<AlbumWithTracks, ApiError> {
+        let url = format!("{BASE_URL}/albums/{album_id}/with-tracks");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<AlbumWithTracks> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает полный список треков исполнителя с пагинацией
+    /// GET /artists/{artist_id}/tracks?page={page}&page-size={page_size}
+    pub async fn get_artist_tracks(
+        &self,
+        artist_id: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<Track>, ApiError> {
+        let url = format!("{BASE_URL}/artists/{artist_id}/tracks");
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[
+                ("page", page.to_string()),
+                ("page-size", page_size.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: ApiResponse<ArtistTracksPage> = resp.json().await?;
+        Ok(body.result.tracks)
+    }
+
+    /// Получает сводную информацию, дискографию и полный каталог треков исполнителя
+    /// GET /artists/{artist_id}/brief-info + GET /artists/{artist_id}/tracks
+    pub async fn get_artist_brief_info(&self, artist_id: u64) -> Result<ArtistBriefInfo, ApiError> {
+        let brief_url = format!("{BASE_URL}/artists/{artist_id}/brief-info");
+        let brief_fut = async {
+            let resp = self.client.get(&brief_url).send().await?.error_for_status()?;
+            let body: ApiResponse<ArtistBriefInfo> = resp.json().await?;
+            Ok::<ArtistBriefInfo, ApiError>(body.result)
+        };
+        let tracks_fut = self.get_artist_tracks(artist_id, 0, 150);
+
+        let (brief_res, tracks_res) = tokio::join!(brief_fut, tracks_fut);
+        let mut info = brief_res?;
+        if let Ok(tracks) = tracks_res {
+            if !tracks.is_empty() {
+                info.all_tracks = tracks;
+            }
+        }
+        if info.all_tracks.is_empty() {
+            info.all_tracks = info.popular_tracks.clone();
+        }
+        Ok(info)
+    }
+
+    /// Запрашивает следующую пачку треков для радиостанции «Моя Волна» (user:onyourwave)
+    pub async fn get_wave_tracks(
+        &self,
+        prev_track_id: Option<&str>,
+    ) -> Result<StationTracksResult, ApiError> {
+        let url = format!("{BASE_URL}/rotor/station/user:onyourwave/tracks");
+        let mut req = self.client.get(&url).query(&[("settings2", "true")]);
+        if let Some(prev) = prev_track_id {
+            req = req.query(&[("queue", prev)]);
+        }
+        let resp = req.send().await?.error_for_status()?;
+        let body: ApiResponse<StationTracksResult> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает список вариантов загрузки трека (битрейты, кодеки)
+    pub async fn get_download_info(&self, track_id: &str) -> Result<Vec<DownloadInfoItem>, ApiError> {
+        let url = format!("{BASE_URL}/tracks/{track_id}/download-info");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<Vec<DownloadInfoItem>> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Получает прямую рабочую ссылку на MP3/AAC аудиопоток трека
+    pub async fn get_stream_url(&self, track_id: &str) -> Result<String, ApiError> {
+        let items = self.get_download_info(track_id).await?;
+        
+        // Предпочитаем MP3 с максимальным битрейтом (320 или 192 kbps)
+        let best_item = items
+            .iter()
+            .find(|i| i.codec == "mp3")
+            .or_else(|| items.first())
+            .ok_or_else(|| ApiError::Format("Download info list is empty".to_string()))?;
+
+        // Запрашиваем XML метаданные стрима
+        let xml_resp = self
+            .client
+            .get(&best_item.download_info_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+
+        let meta: DownloadInfoXml = quick_xml::de::from_str(&xml_resp)?;
+        let direct_url = generate_stream_url(&meta.host, &meta.path, &meta.ts, &meta.s, DEFAULT_SALT);
+        Ok(direct_url)
+    }
+
+    /// Скачивает аудиофайл трека в буфер памяти (Vec<u8>)
+    pub async fn download_track_bytes(&self, stream_url: &str) -> Result<Vec<u8>, ApiError> {
+        let resp = self.client.get(stream_url).send().await?.error_for_status()?;
+        let bytes = resp.bytes().await?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Отправляет feedback-событие для обучения «Моей Волны»
+    pub async fn send_feedback(&self, event: &FeedbackEvent<'_>) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/rotor/station/user:onyourwave/feedback");
+        let _ = self.client.post(&url).json(event).send().await?;
+        Ok(())
+    }
+
+    /// Ставит лайк треку (добавляет в «Мне нравится»)
+    pub async fn like_track(&self, uid: u64, track_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/tracks/add-multiple");
+        let params = [("track-ids", track_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Снимает лайк с трека (удаляет из «Мне нравится»)
+    pub async fn unlike_track(&self, uid: u64, track_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/tracks/remove");
+        let params = [("track-ids", track_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
+    }
+}
+
+/// Вычисляет подписанный URL аудиопотока по спецификации Яндекс Музыки
+pub fn generate_stream_url(host: &str, path: &str, ts: &str, s: &str, salt: &str) -> String {
+    let path_normalized = path.strip_prefix('/').unwrap_or(path);
+    let to_hash = format!("{}{}{}", salt, path_normalized, s);
+
+    let mut hasher = Md5::new();
+    hasher.update(to_hash.as_bytes());
+    let hash = format!("{:x}", hasher.finalize());
+
+    let final_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    };
+
+    format!("https://{}/get-mp3/{}/{}{}", host, hash, ts, final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_url_generation() {
+        let host = "s123iva.storage.yandex.net";
+        let path = "/get-mp3/0123456789abcdef/track";
+        let ts = "1234567890";
+        let s = "abcdef123456";
+
+        let url = generate_stream_url(host, path, ts, s, DEFAULT_SALT);
+        assert!(url.starts_with("https://s123iva.storage.yandex.net/get-mp3/"));
+        assert!(url.contains(&format!("/{ts}{path}")));
+    }
+
+    #[test]
+    fn test_album_volumes_enrichment() {
+        let json = r#"{
+            "id": 554433,
+            "title": "Test Album",
+            "year": 2025,
+            "coverUri": "avatars.yandex.net/get-music-content/123/abc/%%",
+            "artists": [{"id": 777, "name": "Test Artist"}],
+            "volumes": [
+                [
+                    {"id": 1001, "title": "Track 1", "durationMs": 180000, "artists": [{"id": 777, "name": "Test Artist"}]},
+                    {"id": "1002", "title": "Track 2", "durationMs": 210000, "artists": [{"id": 777, "name": "Test Artist"}]}
+                ]
+            ]
+        }"#;
+        let album: AlbumWithTracks = serde_json::from_str(json).expect("Failed to parse Album");
+        assert_eq!(album.id_u64(), Some(554433));
+        assert_eq!(album.title_or_default(), "Test Album");
+
+        let tracks = album.into_tracks();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].cover_url(200).as_deref(), Some("https://avatars.yandex.net/get-music-content/123/abc/200x200"));
+        assert_eq!(tracks[0].albums.first().and_then(|a| a.id_u64()), Some(554433));
+    }
+
+    #[test]
+    fn test_artist_brief_info_deserialization() {
+        let json = r#"{
+            "artist": {
+                "id": 9988,
+                "name": "Cyber Artist",
+                "genres": ["electronic", "synthwave"]
+            },
+            "albums": [
+                {"id": 554433, "title": "First Album", "year": 2024, "trackCount": 10}
+            ],
+            "popularTracks": [
+                {"id": 2001, "title": "Hit Song", "durationMs": 195000}
+            ]
+        }"#;
+        let info: ArtistBriefInfo = serde_json::from_str(json).expect("Failed to parse ArtistBriefInfo");
+        assert_eq!(info.artist.as_ref().and_then(|a| a.id_u64()), Some(9988));
+        assert_eq!(info.albums.len(), 1);
+        assert_eq!(info.popular_tracks.len(), 1);
+    }
+
+    #[test]
+    fn test_track_resolved_artists_decomposed() {
+        let json = r#"{
+            "id": 9001,
+            "title": "Collab Track",
+            "durationMs": 180000,
+            "artists": [
+                {
+                    "id": 111,
+                    "name": "Artist One feat. Artist Two",
+                    "decomposed": [
+                        " feat. ",
+                        {"id": 222, "name": "Artist Two"}
+                    ]
+                }
+            ]
+        }"#;
+        let track: Track = serde_json::from_str(json).expect("Failed to parse Track with decomposed artists");
+        let resolved = track.resolved_artists();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0], ("Artist One".to_string(), Some(111)));
+        assert_eq!(resolved[1], ("Artist Two".to_string(), Some(222)));
+    }
+}

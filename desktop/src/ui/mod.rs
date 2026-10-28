@@ -1,0 +1,2476 @@
+mod image_cache;
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::core::api::{Album, ArtistBriefInfo, Playlist, Track};
+use crate::core::audio::{PlaybackMode, PlayerCommand, PlayerEvent};
+use image_cache::ImageCache;
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum WindowMode {
+    Full,
+    Hud,
+}
+
+pub fn run_desktop_app(
+    player_cmd_tx: UnboundedSender<PlayerCommand>,
+    player_event_rx: UnboundedReceiver<PlayerEvent>,
+    initial_volume: f32,
+) -> eframe::Result {
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 640.0])
+            .with_min_inner_size([380.0, 74.0])
+            .with_transparent(true)
+            .with_title("YaMusic — Native Rust Client"),
+        ..Default::default()
+    };
+    options.multisampling = 0;
+    options.depth_buffer = 0;
+    options.stencil_buffer = 0;
+
+    eframe::run_native(
+        "YaMusic Desktop",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(DesktopApp::new(
+                player_cmd_tx,
+                player_event_rx,
+                initial_volume,
+            )))
+        }),
+    )
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum CollectionSubTab {
+    Liked,
+    Playlists,
+}
+
+pub struct DesktopApp {
+    player_cmd_tx: UnboundedSender<PlayerCommand>,
+    player_event_rx: UnboundedReceiver<PlayerEvent>,
+
+    // Контекст и состояние воспроизведения
+    playback_mode: PlaybackMode,
+    current_title: String,
+    current_artist: String,
+    current_track: Option<Track>,
+    current_track_id: Option<String>,
+    current_cover_url: Option<String>,
+    is_playing: bool,
+    position: Duration,
+    duration: Duration,
+    volume: f32,
+
+    // Интерактивная перемотка
+    is_seeking: bool,
+    seek_target_sec: f32,
+
+    // Коллекция треков ("Мне нравится")
+    liked_tracks: Vec<Track>,
+    liked_track_ids: HashSet<String>,
+    is_loading_collection: bool,
+    collection_loaded: bool,
+
+    // Пользовательские плейлисты
+    collection_subtab: CollectionSubTab,
+    user_playlists: Vec<Playlist>,
+    is_loading_playlists: bool,
+    playlists_loaded: bool,
+    selected_playlist: Option<(Playlist, Vec<Track>)>,
+    is_loading_playlist_details: bool,
+
+    // Альбомы и исполнители
+    selected_album: Option<(Album, Vec<Track>)>,
+    selected_artist: Option<ArtistBriefInfo>,
+    artist_show_all_tracks: bool,
+    is_loading_details: bool,
+    previous_tab: Tab,
+
+    // Кэш обложек альбомов
+    image_cache: ImageCache,
+
+    // Режим окна (Полный плеер vs Плавающий HUD)
+    window_mode: WindowMode,
+    hud_anim_progress: f32,
+    hud_last_hover_time: Instant,
+    hud_is_hovered: bool,
+    yandex_icon_texture: Option<TextureHandle>,
+
+    // Активный раздел
+    active_tab: Tab,
+    status_text: String,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Tab {
+    MyWave,
+    Playlists,
+    Album,
+    Artist,
+    Settings,
+}
+
+impl DesktopApp {
+    pub fn new(
+        player_cmd_tx: UnboundedSender<PlayerCommand>,
+        player_event_rx: UnboundedReceiver<PlayerEvent>,
+        initial_volume: f32,
+    ) -> Self {
+        // Запускаем фоновую синхронизацию любимых треков для отображения сердечек
+        let _ = player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+
+        Self {
+            player_cmd_tx,
+            player_event_rx,
+            playback_mode: PlaybackMode::Wave,
+            current_title: "Моя Волна".to_string(),
+            current_artist: "Яндекс Музыка".to_string(),
+            current_track: None,
+            current_track_id: None,
+            current_cover_url: None,
+            is_playing: false,
+            position: Duration::ZERO,
+            duration: Duration::from_secs(180),
+            volume: initial_volume.clamp(0.0, 1.0),
+            is_seeking: false,
+            seek_target_sec: 0.0,
+            liked_tracks: Vec::new(),
+            liked_track_ids: HashSet::new(),
+            is_loading_collection: true,
+            collection_loaded: false,
+            collection_subtab: CollectionSubTab::Liked,
+            user_playlists: Vec::new(),
+            is_loading_playlists: false,
+            playlists_loaded: false,
+            selected_playlist: None,
+            is_loading_playlist_details: false,
+            selected_album: None,
+            selected_artist: None,
+            artist_show_all_tracks: false,
+            is_loading_details: false,
+            previous_tab: Tab::MyWave,
+            image_cache: ImageCache::new(),
+            window_mode: WindowMode::Full,
+            hud_anim_progress: 0.0,
+            hud_last_hover_time: Instant::now() - Duration::from_secs(5),
+            hud_is_hovered: false,
+            yandex_icon_texture: None,
+            active_tab: Tab::MyWave,
+            status_text: "Синхронизация библиотеки...".to_string(),
+        }
+    }
+
+    pub fn open_album(&mut self, album_id: u64) {
+        self.is_loading_details = true;
+        self.selected_album = None;
+        if self.active_tab != Tab::Album && self.active_tab != Tab::Artist {
+            self.previous_tab = self.active_tab;
+        }
+        self.active_tab = Tab::Album;
+        let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id });
+    }
+
+    pub fn open_artist(&mut self, artist_id: u64) {
+        self.is_loading_details = true;
+        self.selected_artist = None;
+        self.artist_show_all_tracks = false;
+        if self.active_tab != Tab::Album && self.active_tab != Tab::Artist {
+            self.previous_tab = self.active_tab;
+        }
+        self.active_tab = Tab::Artist;
+        let _ = self.player_cmd_tx.send(PlayerCommand::LoadArtistDetails { artist_id });
+    }
+
+    pub fn switch_to_hud(&mut self, ctx: &egui::Context) {
+        self.window_mode = WindowMode::Hud;
+        self.hud_anim_progress = 0.0;
+        self.hud_last_hover_time = Instant::now() - Duration::from_secs(5);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(380.0, 74.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+    }
+
+    pub fn switch_to_full(&mut self, ctx: &egui::Context) {
+        self.window_mode = WindowMode::Full;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1000.0, 640.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+    }
+
+    fn ensure_yandex_icon(&mut self, ctx: &egui::Context) {
+        if self.yandex_icon_texture.is_none() {
+            let icon_bytes = include_bytes!("../../../hud/assets/icon_48x48.png");
+            if let Ok(img) = image::load_from_memory(icon_bytes) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let pixels = rgba.as_flat_samples();
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+                self.yandex_icon_texture = Some(ctx.load_texture("yandex_icon", color_image, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    /// Кнопка лайка без неподдерживаемых в шрифтах egui глифов (U+FE0F / U+1F90D -> □)
+    fn render_like_button(ui: &mut egui::Ui, is_liked: bool, font_size: f32) -> (bool, bool) {
+        let heart_color = if is_liked {
+            Color32::from_rgb(255, 65, 95)
+        } else {
+            Color32::from_rgb(90, 96, 115)
+        };
+        let btn = egui::Button::new(
+            egui::RichText::new("♥")
+                .font(FontId::proportional(font_size))
+                .color(heart_color),
+        )
+        .fill(Color32::TRANSPARENT)
+        .min_size(Vec2::new(26.0, 26.0));
+
+        let resp = ui.add(btn);
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let clicked = resp
+            .on_hover_text(if is_liked {
+                "Удалить из «Мне нравится»"
+            } else {
+                "Добавить в «Мне нравится»"
+            })
+            .clicked();
+        (clicked, hovered)
+    }
+
+    /// Рендерит список исполнителей трека (включая `decomposed` / `feat.`), где каждый исполнитель — отдельная кликабельная ссылка.
+    /// Если исполнителей слишком много для ширины колонки (например, 9 артистов в `KONSTRUKT`),
+    /// выводит помещающихся исполнителей без наложения и компактную кнопку `+N` с выпадающим списком всех артистов.
+    fn render_artist_links(
+        ui: &mut egui::Ui,
+        track: Option<&crate::core::api::models::Track>,
+        fallback_text: &str,
+        size: Vec2,
+        font_size: f32,
+        fixed_width: bool,
+    ) -> (Option<u64>, bool, bool) {
+        let mut clicked_artist_id = None;
+        let mut any_clicked = false;
+        let mut any_hovered = false;
+        let resolved = track.map(|t| t.resolved_artists()).unwrap_or_default();
+
+        let mut render_items = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            if resolved.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(fallback_text)
+                            .color(Color32::from_rgb(150, 155, 170))
+                            .font(FontId::proportional(font_size)),
+                    )
+                    .truncate(),
+                );
+                return;
+            }
+
+            let max_w = size.x.max(80.0);
+            let badge_reserve = if resolved.len() > 1 { 34.0 } else { 0.0 };
+            let mut used_w = 0.0_f32;
+            let mut hidden_start: Option<usize> = None;
+
+            for (idx, (artist_name, artist_id)) in resolved.iter().enumerate() {
+                let has_more = idx + 1 < resolved.len();
+                let limit_w = if has_more {
+                    (max_w - badge_reserve).max(45.0)
+                } else {
+                    max_w
+                };
+
+                let comma_w = if idx > 0 { 10.0 } else { 0.0 };
+                let text_w = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        artist_name.clone(),
+                        FontId::proportional(font_size),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                }) + 4.0;
+
+                if idx > 0 && used_w + comma_w + text_w > limit_w {
+                    hidden_start = Some(idx);
+                    break;
+                }
+
+                if idx > 0 {
+                    ui.label(
+                        egui::RichText::new(", ")
+                            .color(Color32::from_rgb(120, 125, 140))
+                            .font(FontId::proportional(font_size)),
+                    );
+                    used_w += comma_w;
+                }
+
+                let display_name = if idx == 0 && text_w > limit_w {
+                    let mut chars: Vec<char> = artist_name.chars().collect();
+                    if chars.len() > 14 {
+                        chars.truncate(13);
+                        format!("{}…", chars.into_iter().collect::<String>())
+                    } else {
+                        artist_name.clone()
+                    }
+                } else {
+                    artist_name.clone()
+                };
+
+                ui.push_id(("artist_btn", idx, artist_id.unwrap_or(0)), |ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(&display_name)
+                            .color(Color32::from_rgb(160, 165, 185))
+                            .font(FontId::proportional(font_size)),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .frame(false);
+
+                    let resp = ui.add(btn);
+                    if resp.hovered() {
+                        any_hovered = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp
+                        .on_hover_text(format!("Перейти к исполнителю: {}", artist_name))
+                        .clicked()
+                    {
+                        clicked_artist_id = *artist_id;
+                        any_clicked = true;
+                    }
+                });
+
+                used_w += text_w.min(limit_w);
+            }
+
+            if let Some(start_idx) = hidden_start {
+                let remaining = resolved.len().saturating_sub(start_idx);
+                let all_names = resolved
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                ui.add_space(4.0);
+                ui.push_id(("more_artists_menu", start_idx, resolved.len()), |ui| {
+                    let menu_resp = ui.menu_button(
+                        egui::RichText::new(format!("+{remaining}"))
+                            .font(FontId::proportional((font_size - 1.0).max(10.5)))
+                            .color(Color32::from_rgb(255, 204, 0))
+                            .strong(),
+                        |ui| {
+                            ui.set_min_width(180.0);
+                            ui.label(
+                                egui::RichText::new("Все исполнители трека:")
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgb(140, 145, 160)),
+                            );
+                            ui.separator();
+                            for (a_idx, (a_name, a_id)) in resolved.iter().enumerate() {
+                                ui.push_id(("popup_artist_item", a_idx, a_id.unwrap_or(0)), |ui| {
+                                    let item_btn = egui::Button::new(
+                                        egui::RichText::new(a_name)
+                                            .font(FontId::proportional(13.5))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .min_size(Vec2::new(170.0, 24.0));
+
+                                    if ui.add(item_btn).clicked() {
+                                        clicked_artist_id = *a_id;
+                                        any_clicked = true;
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                    if menu_resp.response.hovered() {
+                        any_hovered = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    menu_resp.response.on_hover_text(format!("Все исполнители: {all_names}"));
+                });
+            }
+        };
+
+        if fixed_width {
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_size(size);
+                    ui.set_max_size(size);
+                    render_items(ui);
+                },
+            );
+        } else {
+            render_items(ui);
+        }
+
+        (clicked_artist_id, any_clicked, any_hovered)
+    }
+
+    /// Единый рендер строки трека для всех таблиц (Коллекция, Плейлисты, Альбом, Топ артиста, Все треки артиста).
+    /// Изолирует `egui::Id` каждой строки и не перекрывает дочерние кнопки (лайк, артисты, альбом) внешним `interact`.
+    fn render_track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        track: &Track,
+        show_cover: bool,
+        show_album_col: bool,
+        title_w: f32,
+        artist_w: f32,
+    ) -> (bool, bool, Option<u64>, Option<u64>) {
+        let mut play_clicked = false;
+        let mut like_clicked = false;
+        let mut open_album = None;
+        let mut open_artist = None;
+
+        let track_id_str = track.id_string();
+        let is_current = self.current_track_id.as_deref() == Some(&track_id_str);
+        let is_liked = self.liked_track_ids.contains(&track_id_str);
+
+        ui.push_id(("track_row", i, &track_id_str), |ui| {
+            let bg_color = if is_current {
+                Color32::from_rgba_unmultiplied(255, 204, 0, 28)
+            } else if i % 2 == 0 {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+            } else {
+                Color32::TRANSPARENT
+            };
+
+            let frame = egui::Frame::none()
+                .fill(bg_color)
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 5.0));
+
+            let mut sub_clicked = false;
+            let mut sub_hovered = false;
+
+            let resp = frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // 1. Номер трека / индикатор воспроизведения (кликабелен для запуска трека)
+                    let num_text = if is_current && self.is_playing {
+                        egui::RichText::new("▶").color(Color32::from_rgb(255, 204, 0))
+                    } else {
+                        egui::RichText::new(format!("{}", i + 1)).color(Color32::from_rgb(120, 125, 140))
+                    };
+                    let num_btn = egui::Button::new(num_text)
+                        .fill(Color32::TRANSPARENT)
+                        .frame(false);
+                    if ui.add_sized(Vec2::new(26.0, 28.0), num_btn).clicked() {
+                        play_clicked = true;
+                    }
+
+                    // 2. Мини-обложка (опционально)
+                    if show_cover {
+                        let mini_cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(30.0, 30.0));
+                        let mut has_cover = false;
+                        if let Some(cover_url) = track.cover_url(100) {
+                            if let Some(tex) = self.image_cache.get_or_load(&cover_url) {
+                                ui.painter().image(
+                                    tex.id(),
+                                    mini_cover_rect,
+                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                has_cover = true;
+                            }
+                        }
+                        if !has_cover {
+                            ui.painter().rect_filled(
+                                mini_cover_rect,
+                                Rounding::same(4.0),
+                                Color32::from_rgb(32, 35, 45),
+                            );
+                        }
+                        let (_, cov_resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+                        if let Some(alb_id) = track.albums.first().and_then(|a| a.id_u64()) {
+                            if cov_resp.hovered() {
+                                sub_hovered = true;
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if cov_resp.on_hover_text("Открыть альбом").clicked() {
+                                open_album = Some(alb_id);
+                                sub_clicked = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+
+                    // 3. Название трека (кликабельно для запуска трека)
+                    let title_color = if is_current {
+                        Color32::from_rgb(255, 204, 0)
+                    } else {
+                        Color32::WHITE
+                    };
+                    let title_btn = egui::Button::new(
+                        egui::RichText::new(&track.title)
+                            .color(title_color)
+                            .font(FontId::proportional(14.0))
+                            .strong(),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .frame(false)
+                    .truncate();
+
+                    let title_resp = ui.add_sized(Vec2::new(title_w, 28.0), title_btn);
+                    if title_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if title_resp.clicked() {
+                        play_clicked = true;
+                    }
+
+                    // 4. Исполнители (индивидуальные ссылки + выпадающее меню `+N`, если их много)
+                    let (clicked_art_id, art_clicked, art_hovered) = Self::render_artist_links(
+                        ui,
+                        Some(track),
+                        &track.artist_names(),
+                        Vec2::new(artist_w, 28.0),
+                        12.5,
+                        true,
+                    );
+                    if art_hovered {
+                        sub_hovered = true;
+                    }
+                    if art_clicked {
+                        open_artist = clicked_art_id;
+                        sub_clicked = true;
+                    }
+
+                    // 5. Альбом (опционально)
+                    if show_album_col {
+                        let alb_title = track
+                            .albums
+                            .first()
+                            .map(|a| a.title_or_default())
+                            .unwrap_or("");
+                        let alb_btn = egui::Button::new(
+                            egui::RichText::new(alb_title)
+                                .color(Color32::from_rgb(140, 145, 160))
+                                .font(FontId::proportional(13.0)),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .frame(false)
+                        .truncate();
+                        let alb_resp = ui.add_sized(Vec2::new(145.0, 28.0), alb_btn);
+                        if let Some(alb_id) = track.albums.first().and_then(|a| a.id_u64()) {
+                            if alb_resp.hovered() {
+                                sub_hovered = true;
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if alb_resp.on_hover_text("Перейти к альбому").clicked() {
+                                open_album = Some(alb_id);
+                                sub_clicked = true;
+                            }
+                        }
+                    }
+
+                    // 6. Кнопка лайка (работает сразу в строке без запуска трека)
+                    ui.push_id("row_like_btn", |ui| {
+                        let (h_clicked, h_hovered) = Self::render_like_button(ui, is_liked, 14.0);
+                        if h_hovered {
+                            sub_hovered = true;
+                        }
+                        if h_clicked {
+                            like_clicked = true;
+                            sub_clicked = true;
+                        }
+                    });
+
+                    // 7. Длительность трека справа
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let dur_secs = track.duration_ms / 1000;
+                        let dur_text = format!("{:02}:{:02}", dur_secs / 60, dur_secs % 60);
+                        ui.label(
+                            egui::RichText::new(dur_text)
+                                .color(Color32::from_rgb(120, 125, 140))
+                                .font(FontId::monospace(12.0)),
+                        );
+                    });
+                });
+            });
+
+            // Клик по свободному месту строки (вне кнопок лайка/артиста/альбома) также запускает трек
+            let bg_clicked = !sub_clicked
+                && !sub_hovered
+                && ui.rect_contains_pointer(resp.response.rect)
+                && ui.input(|inp| inp.pointer.button_clicked(egui::PointerButton::Primary))
+                && !ui.ctx().is_using_pointer();
+
+            if !sub_clicked && (play_clicked || bg_clicked) {
+                play_clicked = true;
+            }
+        });
+
+        (play_clicked, like_clicked, open_album, open_artist)
+    }
+}
+
+impl eframe::App for DesktopApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.window_mode == WindowMode::Hud {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [14.0 / 255.0, 15.0 / 255.0, 19.0 / 255.0, 1.0]
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Обновляем загруженные GPU-текстуры обложек
+        self.image_cache.update(ctx);
+        self.ensure_yandex_icon(ctx);
+
+        // Читаем входящие события из аудиосервиса
+        while let Ok(event) = self.player_event_rx.try_recv() {
+            match event {
+                PlayerEvent::TrackStarted { track, duration } => {
+                    self.current_artist = track.artist_names();
+                    self.current_track_id = Some(track.id_string());
+                    self.current_title = track.title.clone();
+                    self.current_cover_url = track.cover_url(200);
+                    self.current_track = Some(track);
+                    self.duration = duration;
+                    self.is_playing = true;
+                    self.position = Duration::ZERO;
+                    self.is_seeking = false;
+                }
+                PlayerEvent::LikedTracksLoaded(tracks) => {
+                    self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
+                    self.liked_tracks = tracks;
+                    self.is_loading_collection = false;
+                    self.collection_loaded = true;
+                }
+                PlayerEvent::LikeStatusChanged { track, is_liked } => {
+                    let track_id = track.id_string();
+                    if is_liked {
+                        self.liked_track_ids.insert(track_id.clone());
+                        if !self.liked_tracks.iter().any(|t| t.id_string() == track_id) {
+                            self.liked_tracks.insert(0, track);
+                        }
+                    } else {
+                        self.liked_track_ids.remove(&track_id);
+                        self.liked_tracks.retain(|t| t.id_string() != track_id);
+                    }
+                }
+                PlayerEvent::PlaybackStateChanged { is_playing } => {
+                    self.is_playing = is_playing;
+                }
+                PlayerEvent::ModeChanged(mode) => {
+                    self.playback_mode = mode;
+                }
+                PlayerEvent::PositionUpdated(pos) => {
+                    if !self.is_seeking {
+                        self.position = pos;
+                    }
+                }
+                PlayerEvent::VolumeChanged(v) => {
+                    self.volume = v;
+                }
+                PlayerEvent::UserPlaylistsLoaded(playlists) => {
+                    self.user_playlists = playlists;
+                    self.is_loading_playlists = false;
+                    self.playlists_loaded = true;
+                }
+                PlayerEvent::PlaylistDetailsLoaded { playlist, tracks } => {
+                    self.selected_playlist = Some((playlist, tracks));
+                    self.is_loading_playlist_details = false;
+                }
+                PlayerEvent::AlbumDetailsLoaded { album, tracks } => {
+                    self.selected_album = Some((album, tracks));
+                    self.is_loading_details = false;
+                }
+                PlayerEvent::ArtistDetailsLoaded(info) => {
+                    self.selected_artist = Some(info);
+                    self.is_loading_details = false;
+                }
+                PlayerEvent::StatusChanged(status) => {
+                    self.status_text = status;
+                }
+                PlayerEvent::Error(err) => {
+                    self.status_text = format!("Ошибка: {err}");
+                    self.is_loading_details = false;
+                }
+            }
+        }
+
+        // Горячая клавиша F11 — мгновенное переключение Полный плеер <-> HUD
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            if self.window_mode == WindowMode::Full {
+                self.switch_to_hud(ctx);
+            } else {
+                self.switch_to_full(ctx);
+            }
+        }
+
+        // Запрашиваем перерисовку во время воспроизведения для плавного таймлайна
+        if self.is_playing {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        if self.window_mode == WindowMode::Hud {
+            self.render_hud_mode(ctx);
+            return;
+        }
+
+        // 1. Левая навигационная панель (Sidebar)
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .default_width(220.0)
+            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::from_rgb(18, 19, 24)))
+            .show(ctx, |ui| {
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("Яндекс Музыка")
+                            .font(FontId::proportional(18.0))
+                            .color(Color32::from_rgb(255, 204, 0))
+                            .strong(),
+                    );
+                });
+
+                ui.add_space(30.0);
+
+                let nav_item = |ui: &mut egui::Ui, name: &str, tab: Tab, current: Tab| -> bool {
+                    let is_active = tab == current;
+                    let text_color = if is_active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(150, 155, 170)
+                    };
+                    let bg_color = if is_active {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+
+                    let btn = egui::Button::new(
+                        egui::RichText::new(name)
+                            .font(FontId::proportional(15.0))
+                            .color(text_color),
+                    )
+                    .fill(bg_color)
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(190.0, 36.0));
+
+                    ui.add(btn).clicked()
+                };
+
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    if nav_item(ui, "🌊  Моя Волна", Tab::MyWave, self.active_tab) {
+                        self.active_tab = Tab::MyWave;
+                    }
+                    ui.add_space(6.0);
+                    if nav_item(ui, "🎵  Коллекция", Tab::Playlists, self.active_tab) {
+                        self.active_tab = Tab::Playlists;
+                        if !self.collection_loaded && !self.is_loading_collection {
+                            self.is_loading_collection = true;
+                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if nav_item(ui, "⚙️  Настройки", Tab::Settings, self.active_tab) {
+                        self.active_tab = Tab::Settings;
+                    }
+                });
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("YaMusic Native v0.1")
+                            .font(FontId::proportional(11.0))
+                            .color(Color32::from_rgb(90, 95, 110)),
+                    );
+                });
+            });
+
+        // 2. Нижняя панель плеера (Player Bar)
+        egui::TopBottomPanel::bottom("player_bar")
+            .resizable(false)
+            .exact_height(86.0)
+            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::from_rgb(22, 23, 29)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(16.0);
+
+                    let mut open_player_album = None;
+                    let mut open_player_artist = None;
+
+                    let cur_album_id = self.current_track.as_ref().and_then(|t| t.albums.first()).and_then(|a| a.id_u64());
+
+                    // Обложка текущего трека (реальная с avatars.yandex.net или стильный placeholder)
+                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(54.0, 54.0));
+                    let mut rendered_cover = false;
+                    if let Some(cover_url) = &self.current_cover_url {
+                        if let Some(tex) = self.image_cache.get_or_load(cover_url) {
+                            ui.painter().image(
+                                tex.id(),
+                                cover_rect,
+                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            rendered_cover = true;
+                        }
+                    }
+                    if !rendered_cover {
+                        ui.painter().rect_filled(cover_rect, Rounding::same(8.0), Color32::from_rgb(38, 41, 52));
+                        ui.painter().text(
+                            cover_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "🎵",
+                            FontId::proportional(22.0),
+                            Color32::from_rgb(255, 204, 0),
+                        );
+                    }
+                    let (_, cover_resp) = ui.allocate_exact_size(Vec2::new(54.0, 54.0), egui::Sense::click());
+                    if cur_album_id.is_some() && cover_resp.on_hover_text("Открыть альбом").clicked() {
+                        open_player_album = cur_album_id;
+                    }
+
+                    ui.add_space(12.0);
+
+                    // Метаданные текущего трека + кнопка лайка (❤️)
+                    ui.vertical(|ui| {
+                        ui.set_width(275.0);
+                        ui.horizontal(|ui| {
+                            let title_btn = egui::Button::new(
+                                egui::RichText::new(&self.current_title)
+                                    .font(FontId::proportional(14.5))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .frame(false)
+                            .truncate();
+
+                            let title_resp = ui.add(title_btn);
+                            if cur_album_id.is_some() && title_resp.on_hover_text("Перейти к альбому").clicked() {
+                                open_player_album = cur_album_id;
+                            }
+
+                            if let Some(track) = &self.current_track {
+                                let is_liked = self.liked_track_ids.contains(&track.id_string());
+                                let (h_clicked, _) = Self::render_like_button(ui, is_liked, 15.0);
+                                if h_clicked {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(track.clone()));
+                                }
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            let (clicked_art_id, _, _) = Self::render_artist_links(
+                                ui,
+                                self.current_track.as_ref(),
+                                &self.current_artist,
+                                Vec2::new(205.0, 20.0),
+                                12.0,
+                                false,
+                            );
+                            if clicked_art_id.is_some() {
+                                open_player_artist = clicked_art_id;
+                            }
+                            let mode_badge = match self.playback_mode {
+                                PlaybackMode::Wave => {
+                                    egui::RichText::new("• 🌊 Волна")
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgb(255, 204, 0))
+                                }
+                                PlaybackMode::Collection => {
+                                    egui::RichText::new("• 🎵 Коллекция")
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgb(130, 180, 255))
+                                }
+                            };
+                            ui.label(mode_badge);
+                        });
+                    });
+
+                    // Центр: кнопки управления и интерактивный таймлайн с перемоткой
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+
+                            // Предыдущий трек
+                            let prev = egui::Button::new("⏮").min_size(Vec2::new(32.0, 32.0));
+                            if ui.add(prev).clicked() {
+                                let _ = self.player_cmd_tx.send(PlayerCommand::PreviousTrack);
+                            }
+
+                            // Воспроизведение / Пауза
+                            let play_icon = if self.is_playing { "⏸" } else { "▶" };
+                            let play_btn = egui::Button::new(
+                                egui::RichText::new(play_icon)
+                                    .color(Color32::BLACK)
+                                    .font(FontId::proportional(16.0)),
+                            )
+                            .fill(Color32::from_rgb(255, 204, 0))
+                            .rounding(Rounding::same(18.0))
+                            .min_size(Vec2::new(36.0, 36.0));
+
+                            if ui.add(play_btn).clicked() {
+                                let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
+                            }
+
+                            // Следующий трек (0 мс задержки благодаря pre-buffering)
+                            let next = egui::Button::new("⏭").min_size(Vec2::new(32.0, 32.0));
+                            if ui.add(next).clicked() {
+                                let _ = self.player_cmd_tx.send(PlayerCommand::NextTrack);
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Интерактивный таймлайн с перемоткой
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                            // Текущая позиция (ММ:СС)
+                            let cur_sec = if self.is_seeking {
+                                self.seek_target_sec as u64
+                            } else {
+                                self.position.as_secs()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{:02}:{:02}", cur_sec / 60, cur_sec % 60))
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::from_rgb(150, 155, 170)),
+                            );
+
+                            // Слайдер перемотки
+                            let total_sec = self.duration.as_secs_f32().max(1.0);
+                            let mut slider_val = if self.is_seeking {
+                                self.seek_target_sec
+                            } else {
+                                self.position.as_secs_f32().clamp(0.0, total_sec)
+                            };
+
+                            let slider = egui::Slider::new(&mut slider_val, 0.0..=total_sec)
+                                .show_value(false)
+                                .trailing_fill(true);
+
+                            let resp = ui.add_sized(Vec2::new(300.0, 14.0), slider);
+                            if resp.drag_started() {
+                                self.is_seeking = true;
+                            }
+                            if self.is_seeking {
+                                self.seek_target_sec = slider_val;
+                            }
+                            if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
+                                self.is_seeking = false;
+                                let new_pos = Duration::from_secs_f32(slider_val);
+                                self.position = new_pos;
+                                let _ = self.player_cmd_tx.send(PlayerCommand::Seek(new_pos));
+                            }
+
+                            // Полная длительность (ММ:СС)
+                            let dur_sec = self.duration.as_secs();
+                            ui.label(
+                                egui::RichText::new(format!("{:02}:{:02}", dur_sec / 60, dur_sec % 60))
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::from_rgb(110, 115, 130)),
+                            );
+                        });
+                    });
+
+                    // Правый блок: кнопка переключения в HUD + слайдер громкости
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
+
+                        let hud_btn = egui::Button::new(
+                            egui::RichText::new("🗗 HUD")
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgb(255, 204, 0))
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 30))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(64.0, 26.0));
+
+                        if ui.add(hud_btn).on_hover_text("Компактный мини-плеер Always-On-Top (F11)").clicked() {
+                            self.switch_to_hud(ctx);
+                        }
+
+                        ui.add_space(14.0);
+
+                        let mut vol = self.volume;
+                        let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true);
+                        let resp = ui.add_sized(Vec2::new(80.0, 18.0), slider);
+                        if resp.changed() {
+                            self.volume = vol;
+                            let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(vol));
+                        }
+
+                        ui.label(
+                            egui::RichText::new("🔊")
+                                .font(FontId::proportional(14.0))
+                                .color(Color32::from_rgb(180, 185, 200)),
+                        );
+                    });
+
+                    if let Some(alb_id) = open_player_album {
+                        self.open_album(alb_id);
+                    }
+                    if let Some(art_id) = open_player_artist {
+                        self.open_artist(art_id);
+                    }
+                });
+            });
+
+        // 3. Центральная область контента
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(14, 15, 19)))
+            .show(ctx, |ui| {
+                ui.add_space(24.0);
+                match self.active_tab {
+                    Tab::MyWave => {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Моя Волна")
+                                    .font(FontId::proportional(34.0))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Бесконечный персональный поток музыки под ваше настроение")
+                                    .font(FontId::proportional(14.0))
+                                    .color(Color32::from_rgb(130, 135, 150)),
+                            );
+
+                            ui.add_space(32.0);
+
+                            // Визуальный интерактивный диск «Моей Волны»
+                            let (rect, disc_resp) = ui.allocate_exact_size(Vec2::new(200.0, 200.0), egui::Sense::click());
+                            if disc_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            let is_wave_active = self.playback_mode == PlaybackMode::Wave;
+
+                            // Аура свечения
+                            let glow_alpha = if disc_resp.hovered() { 32 } else { 16 };
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                100.0,
+                                Color32::from_rgba_unmultiplied(255, 204, 0, glow_alpha),
+                            );
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                98.0,
+                                Stroke::new(if disc_resp.hovered() { 3.0 } else { 2.0 }, Color32::from_rgb(255, 204, 0)),
+                            );
+
+                            let mut rendered_wave_art = false;
+                            if is_wave_active {
+                                if let Some(cover_url) = &self.current_cover_url {
+                                    if let Some(tex) = self.image_cache.get_or_load(cover_url) {
+                                        let inner_rect = Rect::from_center_size(rect.center(), Vec2::new(140.0, 140.0));
+                                        ui.painter().image(
+                                            tex.id(),
+                                            inner_rect,
+                                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        rendered_wave_art = true;
+                                    }
+                                }
+                            }
+
+                            if !rendered_wave_art {
+                                let icon = if !is_wave_active {
+                                    if disc_resp.hovered() { "▶" } else { "🌊" }
+                                } else if self.is_playing {
+                                    "🌊"
+                                } else {
+                                    "▶"
+                                };
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    icon,
+                                    FontId::proportional(54.0),
+                                    Color32::from_rgb(255, 204, 0),
+                                );
+                            }
+
+                            ui.add_space(34.0);
+
+                            let btn_text = if !is_wave_active {
+                                "Включить Мою Волну"
+                            } else if self.is_playing {
+                                "Остановить волну"
+                            } else {
+                                "Продолжить волну"
+                            };
+
+                            let start_wave_btn = egui::Button::new(
+                                egui::RichText::new(btn_text)
+                                    .font(FontId::proportional(16.0))
+                                    .color(Color32::BLACK)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(255, 204, 0))
+                            .rounding(Rounding::same(24.0))
+                            .min_size(Vec2::new(220.0, 48.0));
+
+                            let clicked_btn = ui.add(start_wave_btn).clicked();
+                            let clicked_disc = disc_resp.clicked();
+
+                            if clicked_btn || clicked_disc {
+                                if !is_wave_active {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayWave);
+                                } else {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
+                                }
+                            }
+                        });
+                    }
+                    Tab::Playlists => {
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+
+                            // Переключатель подвкладок: "♥ Мне нравится" / "📁 Плейлисты"
+                            ui.horizontal(|ui| {
+                                let liked_btn = egui::Button::new(
+                                    egui::RichText::new("♥ Мне нравится")
+                                        .font(FontId::proportional(15.0))
+                                        .color(if self.collection_subtab == CollectionSubTab::Liked {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(140, 145, 160)
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if self.collection_subtab == CollectionSubTab::Liked {
+                                    Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                })
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(140.0, 32.0));
+
+                                if ui.add(liked_btn).clicked() {
+                                    self.collection_subtab = CollectionSubTab::Liked;
+                                    self.selected_playlist = None;
+                                    if !self.collection_loaded && !self.is_loading_collection {
+                                        self.is_loading_collection = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+
+                                let pl_btn = egui::Button::new(
+                                    egui::RichText::new("📁 Мои плейлисты")
+                                        .font(FontId::proportional(15.0))
+                                        .color(if self.collection_subtab == CollectionSubTab::Playlists {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(140, 145, 160)
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if self.collection_subtab == CollectionSubTab::Playlists {
+                                    Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                })
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(140.0, 32.0));
+
+                                if ui.add(pl_btn).clicked() {
+                                    self.collection_subtab = CollectionSubTab::Playlists;
+                                    if !self.playlists_loaded && !self.is_loading_playlists {
+                                        self.is_loading_playlists = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            match self.collection_subtab {
+                                CollectionSubTab::Liked => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Мне нравится")
+                                                .font(FontId::proportional(22.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+                                        if !self.liked_tracks.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!("({} треков)", self.liked_tracks.len()))
+                                                    .font(FontId::proportional(14.0))
+                                                    .color(Color32::from_rgb(140, 145, 160)),
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+
+                                    if self.is_loading_collection && self.liked_tracks.is_empty() {
+                                        ui.add_space(30.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.spinner();
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new("Загрузка ваших любимых треков из профиля...")
+                                                    .font(FontId::proportional(15.0))
+                                                    .color(Color32::from_rgb(255, 204, 0)),
+                                            );
+                                        });
+                                    } else if self.liked_tracks.is_empty() {
+                                        ui.add_space(20.0);
+                                        ui.label(
+                                            egui::RichText::new("В коллекции пока нет треков или они еще не синхронизированы.")
+                                                .color(Color32::from_rgb(150, 155, 170)),
+                                        );
+                                    } else {
+                                        // Шапка таблицы треков "Мне нравится"
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(8.0);
+                                            ui.set_min_height(26.0);
+                                            ui.add_sized(
+                                                Vec2::new(32.0, 20.0),
+                                                egui::Label::new(
+                                                    egui::RichText::new("#")
+                                                        .color(Color32::from_rgb(100, 105, 120))
+                                                        .font(FontId::proportional(12.0)),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                Vec2::new(36.0, 20.0),
+                                                egui::Label::new(""),
+                                            );
+                                            ui.add_sized(
+                                                Vec2::new(250.0, 20.0),
+                                                egui::Label::new(
+                                                    egui::RichText::new("НАЗВАНИЕ")
+                                                        .color(Color32::from_rgb(100, 105, 120))
+                                                        .font(FontId::proportional(12.0)),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                Vec2::new(220.0, 20.0),
+                                                egui::Label::new(
+                                                    egui::RichText::new("ИСПОЛНИТЕЛЬ")
+                                                        .color(Color32::from_rgb(100, 105, 120))
+                                                        .font(FontId::proportional(12.0)),
+                                                ),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.add_space(16.0);
+                                                ui.label(
+                                                    egui::RichText::new("ВРЕМЯ")
+                                                        .color(Color32::from_rgb(100, 105, 120))
+                                                        .font(FontId::proportional(12.0)),
+                                                );
+                                            });
+                                        });
+
+                                        ui.separator();
+
+                                        let mut play_index = None;
+                                        let mut toggle_like_track = None;
+                                        let mut open_row_album = None;
+                                        let mut open_row_artist = None;
+                                        let row_height = 42.0;
+                                        let tracks_snapshot = self.liked_tracks.clone();
+                                        let total_rows = tracks_snapshot.len();
+
+                                        egui::ScrollArea::vertical()
+                                            .auto_shrink([false, false])
+                                            .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                                                for i in row_range {
+                                                    let track = &tracks_snapshot[i];
+                                                    let (p_click, l_click, alb, art) = self.render_track_row(
+                                                        ui, i, track, true, false, 240.0, 220.0,
+                                                    );
+                                                    if p_click {
+                                                        play_index = Some(i);
+                                                    }
+                                                    if l_click {
+                                                        toggle_like_track = Some(track.clone());
+                                                    }
+                                                    if alb.is_some() {
+                                                        open_row_album = alb;
+                                                    }
+                                                    if art.is_some() {
+                                                        open_row_artist = art;
+                                                    }
+                                                }
+                                            });
+
+                                        if let Some(t) = toggle_like_track {
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                        }
+                                        if let Some(alb_id) = open_row_album {
+                                            self.open_album(alb_id);
+                                        }
+                                        if let Some(art_id) = open_row_artist {
+                                            self.open_artist(art_id);
+                                        }
+
+                                        if let Some(idx) = play_index {
+                                            let _ = self.player_cmd_tx.send(
+                                                PlayerCommand::PlayTrackList {
+                                                    tracks: self.liked_tracks.clone(),
+                                                    start_index: idx,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                CollectionSubTab::Playlists => {
+                                    let mut close_playlist = false;
+                                    let mut pl_open_album = None;
+                                    let mut pl_open_artist = None;
+                                    if let Some((pl, tracks)) = self.selected_playlist.clone() {
+                                        // Режим просмотра треков выбранного плейлиста
+                                        ui.horizontal(|ui| {
+                                            if ui.button(egui::RichText::new("⬅ Назад к плейлистам").font(FontId::proportional(14.0))).clicked() {
+                                                close_playlist = true;
+                                            }
+                                        });
+
+                                        ui.add_space(10.0);
+
+                                        // Шапка плейлиста: обложка, название, автор, кол-во треков
+                                        ui.horizontal(|ui| {
+                                            let pl_cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(100.0, 100.0));
+                                            let mut pl_cover_rendered = false;
+                                            if let Some(c_url) = pl.cover_url(200) {
+                                                if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        pl_cover_rect,
+                                                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                        Color32::WHITE,
+                                                    );
+                                                    pl_cover_rendered = true;
+                                                }
+                                            }
+                                            if !pl_cover_rendered {
+                                                ui.painter().rect_filled(pl_cover_rect, Rounding::same(8.0), Color32::from_rgb(35, 38, 50));
+                                                ui.painter().text(
+                                                    pl_cover_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "🎵",
+                                                    FontId::proportional(32.0),
+                                                    Color32::from_rgb(255, 204, 0),
+                                                );
+                                            }
+                                            ui.allocate_exact_size(Vec2::new(100.0, 100.0), egui::Sense::hover());
+
+                                            ui.add_space(16.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&pl.title)
+                                                        .font(FontId::proportional(22.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(4.0);
+                                                let author_str = pl.owner.as_ref()
+                                                    .and_then(|o| o.name.as_deref().or(o.display_name.as_deref()))
+                                                    .unwrap_or("Вы");
+                                                ui.label(
+                                                    egui::RichText::new(format!("Автор: {}  •  {} треков", author_str, tracks.len()))
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(Color32::from_rgb(150, 155, 170)),
+                                                );
+
+                                                ui.add_space(10.0);
+                                                let play_all_btn = egui::Button::new(
+                                                    egui::RichText::new("▶  Слушать плейлист")
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(Color32::BLACK)
+                                                        .strong(),
+                                                )
+                                                .fill(Color32::from_rgb(255, 204, 0))
+                                                .rounding(Rounding::same(16.0))
+                                                .min_size(Vec2::new(170.0, 34.0));
+
+                                                if ui.add(play_all_btn).clicked() && !tracks.is_empty() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                                        tracks: tracks.clone(),
+                                                        start_index: 0,
+                                                    });
+                                                }
+                                            });
+                                        });
+
+                                        ui.add_space(16.0);
+
+                                        if tracks.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("В этом плейлисте нет треков.")
+                                                    .color(Color32::from_rgb(150, 155, 170)),
+                                            );
+                                        } else {
+                                            // Таблица треков плейлиста
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(8.0);
+                                                ui.set_min_height(24.0);
+                                                ui.add_sized(Vec2::new(32.0, 20.0), egui::Label::new(egui::RichText::new("#").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                                ui.add_sized(Vec2::new(36.0, 20.0), egui::Label::new(""));
+                                                ui.add_sized(Vec2::new(250.0, 20.0), egui::Label::new(egui::RichText::new("НАЗВАНИЕ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                                ui.add_sized(Vec2::new(220.0, 20.0), egui::Label::new(egui::RichText::new("ИСПОЛНИТЕЛЬ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.add_space(16.0);
+                                                    ui.label(egui::RichText::new("ВРЕМЯ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0)));
+                                                });
+                                            });
+                                            ui.separator();
+
+                                            let mut pl_play_idx = None;
+                                            let mut pl_toggle_like = None;
+                                            let row_height = 42.0;
+
+                                            egui::ScrollArea::vertical()
+                                                .auto_shrink([false, false])
+                                                .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                                                    for i in row_range {
+                                                        let track = &tracks[i];
+                                                        let (p_click, l_click, alb, art) = self.render_track_row(
+                                                            ui, i, track, true, false, 240.0, 220.0,
+                                                        );
+                                                        if p_click {
+                                                            pl_play_idx = Some(i);
+                                                        }
+                                                        if l_click {
+                                                            pl_toggle_like = Some(track.clone());
+                                                        }
+                                                        if alb.is_some() {
+                                                            pl_open_album = alb;
+                                                        }
+                                                        if art.is_some() {
+                                                            pl_open_artist = art;
+                                                        }
+                                                    }
+                                                });
+
+                                            if let Some(t) = pl_toggle_like {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                            }
+
+                                            if let Some(idx) = pl_play_idx {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                                    tracks: tracks.clone(),
+                                                    start_index: idx,
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(alb_id) = pl_open_album {
+                                        self.open_album(alb_id);
+                                    }
+                                    if let Some(art_id) = pl_open_artist {
+                                        self.open_artist(art_id);
+                                    }
+
+                                    if close_playlist {
+                                        self.selected_playlist = None;
+                                    }
+
+                                    if self.selected_playlist.is_none() {
+                                        // Экран со списком плейлистов пользователя
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Мои плейлисты")
+                                                    .font(FontId::proportional(22.0))
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(8.0);
+                                            if !self.user_playlists.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(format!("({} плейлистов)", self.user_playlists.len()))
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(Color32::from_rgb(140, 145, 160)),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(10.0);
+
+                                        if self.is_loading_playlists && self.user_playlists.is_empty() {
+                                            ui.add_space(30.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(20.0);
+                                                ui.spinner();
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    egui::RichText::new("Загрузка ваших плейлистов из Яндекс Музыки...")
+                                                        .font(FontId::proportional(15.0))
+                                                        .color(Color32::from_rgb(255, 204, 0)),
+                                                );
+                                            });
+                                        } else if self.user_playlists.is_empty() {
+                                            ui.add_space(20.0);
+                                            ui.label(
+                                                egui::RichText::new("Плейлисты не найдены.")
+                                                    .color(Color32::from_rgb(150, 155, 170)),
+                                            );
+                                        } else {
+                                            let mut open_kind = None;
+
+                                            egui::ScrollArea::vertical()
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 16.0);
+
+                                                        for pl in &self.user_playlists {
+                                                            let card_w = 170.0;
+                                                            let card_h = 225.0;
+
+                                                            let frame = egui::Frame::none()
+                                                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                                .rounding(Rounding::same(8.0))
+                                                                .inner_margin(egui::Margin::same(10.0));
+
+                                                            let card_resp = frame.show(ui, |ui| {
+                                                                ui.set_width(card_w);
+                                                                ui.set_height(card_h);
+                                                                ui.vertical(|ui| {
+                                                                    // Обложка плейлиста (150x150)
+                                                                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
+                                                                    let mut rendered_cover = false;
+                                                                    if let Some(c_url) = pl.cover_url(200) {
+                                                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                            ui.painter().image(
+                                                                                tex.id(),
+                                                                                cover_rect,
+                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                Color32::WHITE,
+                                                                            );
+                                                                            rendered_cover = true;
+                                                                        }
+                                                                    }
+                                                                    if !rendered_cover {
+                                                                        ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                                                        ui.painter().text(
+                                                                            cover_rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "📁",
+                                                                            FontId::proportional(40.0),
+                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        );
+                                                                    }
+                                                                    ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
+
+                                                                    ui.add_space(8.0);
+                                                                    ui.label(
+                                                                        egui::RichText::new(&pl.title)
+                                                                            .font(FontId::proportional(14.0))
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    );
+                                                                    ui.label(
+                                                                        egui::RichText::new(format!("{} треков", pl.track_count))
+                                                                            .font(FontId::proportional(12.0))
+                                                                            .color(Color32::from_rgb(140, 145, 160)),
+                                                                    );
+                                                                });
+                                                            });
+
+                                                            if card_resp.response.interact(egui::Sense::click()).clicked() {
+                                                                open_kind = Some(pl.kind_id());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+
+                                            if let Some(kind) = open_kind {
+                                                self.is_loading_playlist_details = true;
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Tab::Album => {
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            if ui.button(egui::RichText::new("⬅ Назад").font(FontId::proportional(14.0))).clicked() {
+                                self.active_tab = self.previous_tab;
+                            }
+                            ui.add_space(10.0);
+
+                            if self.is_loading_details && self.selected_album.is_none() {
+                                ui.add_space(30.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.spinner();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("Загрузка альбома...")
+                                            .font(FontId::proportional(15.0))
+                                            .color(Color32::from_rgb(255, 204, 0)),
+                                    );
+                                });
+                            } else if let Some((album, tracks)) = self.selected_album.clone() {
+                                let mut go_to_artist = None;
+
+                                ui.horizontal(|ui| {
+                                    let alb_cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(120.0, 120.0));
+                                    let mut alb_cover_rendered = false;
+                                    if let Some(c_url) = album.cover_url(200) {
+                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                alb_cover_rect,
+                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                            alb_cover_rendered = true;
+                                        }
+                                    }
+                                    if !alb_cover_rendered {
+                                        ui.painter().rect_filled(alb_cover_rect, Rounding::same(8.0), Color32::from_rgb(35, 38, 50));
+                                        ui.painter().text(
+                                            alb_cover_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "💿",
+                                            FontId::proportional(36.0),
+                                            Color32::from_rgb(255, 204, 0),
+                                        );
+                                    }
+                                    ui.allocate_exact_size(Vec2::new(120.0, 120.0), egui::Sense::hover());
+
+                                    ui.add_space(18.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("АЛЬБОМ")
+                                                .font(FontId::proportional(11.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(album.title_or_default())
+                                                .font(FontId::proportional(24.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+
+                                        // Кликабельные исполнители альбома (включая decomposed / feat.)
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Исполнитель:")
+                                                    .font(FontId::proportional(13.5))
+                                                    .color(Color32::from_rgb(140, 145, 160)),
+                                            );
+                                            for (idx, (art_name, art_id)) in album.resolved_artists().into_iter().enumerate() {
+                                                ui.push_id(("alb_hdr_art", idx), |ui| {
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(&art_name)
+                                                            .font(FontId::proportional(14.0))
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                                                    .rounding(Rounding::same(6.0));
+                                                    if ui.add(btn).on_hover_text(format!("Открыть дискографию: {}", art_name)).clicked() {
+                                                        if let Some(id) = art_id {
+                                                            go_to_artist = Some(id);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+
+                                        ui.add_space(4.0);
+                                        let year_str = album.year.map(|y| y.to_string()).unwrap_or_else(|| "—".to_string());
+                                        let genre_str = album.genre.as_deref().unwrap_or("Музыка");
+                                        ui.label(
+                                            egui::RichText::new(format!("{}  •  {}  •  {} треков", year_str, genre_str, tracks.len()))
+                                                .font(FontId::proportional(13.0))
+                                                .color(Color32::from_rgb(140, 145, 160)),
+                                        );
+
+                                        ui.add_space(8.0);
+                                        let play_alb_btn = egui::Button::new(
+                                            egui::RichText::new("▶  Слушать альбом")
+                                                .font(FontId::proportional(14.0))
+                                                .color(Color32::BLACK)
+                                                .strong(),
+                                        )
+                                        .fill(Color32::from_rgb(255, 204, 0))
+                                        .rounding(Rounding::same(16.0))
+                                        .min_size(Vec2::new(170.0, 34.0));
+
+                                        if ui.add(play_alb_btn).clicked() && !tracks.is_empty() {
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                                tracks: tracks.clone(),
+                                                start_index: 0,
+                                            });
+                                        }
+                                    });
+                                });
+
+                                if let Some(art_id) = go_to_artist {
+                                    self.open_artist(art_id);
+                                }
+
+                                ui.add_space(16.0);
+
+                                if tracks.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("В этом альбоме нет доступных треков.")
+                                            .color(Color32::from_rgb(150, 155, 170)),
+                                    );
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.set_min_height(24.0);
+                                        ui.add_sized(Vec2::new(32.0, 20.0), egui::Label::new(egui::RichText::new("#").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.add_sized(Vec2::new(280.0, 20.0), egui::Label::new(egui::RichText::new("НАЗВАНИЕ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.add_sized(Vec2::new(200.0, 20.0), egui::Label::new(egui::RichText::new("ИСПОЛНИТЕЛЬ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add_space(16.0);
+                                            ui.label(egui::RichText::new("ВРЕМЯ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0)));
+                                        });
+                                    });
+                                    ui.separator();
+
+                                    let mut alb_play_idx = None;
+                                    let mut alb_toggle_like = None;
+                                    let mut alb_open_artist = None;
+                                    let row_height = 40.0;
+
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                                            for i in row_range {
+                                                let track = &tracks[i];
+                                                let (play_clicked, like_clicked, _, clicked_art) =
+                                                    self.render_track_row(ui, i, track, false, false, 280.0, 200.0);
+                                                if like_clicked {
+                                                    alb_toggle_like = Some(track.clone());
+                                                }
+                                                if let Some(art_id) = clicked_art {
+                                                    alb_open_artist = Some(art_id);
+                                                }
+                                                if play_clicked {
+                                                    alb_play_idx = Some(i);
+                                                }
+                                            }
+                                        });
+
+                                    if let Some(t) = alb_toggle_like {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                    }
+                                    if let Some(art_id) = alb_open_artist {
+                                        self.open_artist(art_id);
+                                    }
+                                    if let Some(idx) = alb_play_idx {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                            tracks: tracks.clone(),
+                                            start_index: idx,
+                                        });
+                                    }
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Альбом не выбран.")
+                                        .color(Color32::from_rgb(150, 155, 170)),
+                                );
+                            }
+                        });
+                    }
+                    Tab::Artist => {
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            if ui.button(egui::RichText::new("⬅ Назад").font(FontId::proportional(14.0))).clicked() {
+                                self.active_tab = self.previous_tab;
+                            }
+                            ui.add_space(10.0);
+
+                            if self.is_loading_details && self.selected_artist.is_none() {
+                                ui.add_space(30.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.spinner();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("Загрузка дискографии исполнителя...")
+                                            .font(FontId::proportional(15.0))
+                                            .color(Color32::from_rgb(255, 204, 0)),
+                                    );
+                                });
+                            } else if let Some(info) = self.selected_artist.clone() {
+                                let artist_name = info.artist.as_ref().map(|a| a.name.as_str()).unwrap_or("Исполнитель");
+                                let genres_str = info.artist.as_ref()
+                                    .map(|a| a.genres.join(", "))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "Артист Яндекс Музыки".to_string());
+
+                                // Шапка исполнителя
+                                ui.horizontal(|ui| {
+                                    let art_cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(110.0, 110.0));
+                                    let mut art_cover_rendered = false;
+                                    if let Some(c_url) = info.artist.as_ref().and_then(|a| a.cover_url(200)) {
+                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                art_cover_rect,
+                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                            art_cover_rendered = true;
+                                        }
+                                    }
+                                    if !art_cover_rendered {
+                                        ui.painter().rect_filled(art_cover_rect, Rounding::same(55.0), Color32::from_rgb(35, 38, 50));
+                                        ui.painter().text(
+                                            art_cover_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "🎤",
+                                            FontId::proportional(36.0),
+                                            Color32::from_rgb(255, 204, 0),
+                                        );
+                                    }
+                                    ui.allocate_exact_size(Vec2::new(110.0, 110.0), egui::Sense::hover());
+
+                                    ui.add_space(18.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("ИСПОЛНИТЕЛЬ")
+                                                .font(FontId::proportional(11.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(artist_name)
+                                                .font(FontId::proportional(26.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        let total_tracks_count = info.artist.as_ref()
+                                            .and_then(|a| a.counts.as_ref())
+                                            .map(|c| c.tracks as usize)
+                                            .unwrap_or(info.all_tracks.len())
+                                            .max(info.all_tracks.len());
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}  •  {} треков  •  {} альбомов",
+                                                genres_str,
+                                                total_tracks_count,
+                                                info.albums.len()
+                                            ))
+                                            .font(FontId::proportional(13.5))
+                                            .color(Color32::from_rgb(140, 145, 160)),
+                                        );
+
+                                        ui.add_space(10.0);
+                                        let tracks_to_play = if !info.all_tracks.is_empty() {
+                                            &info.all_tracks
+                                        } else {
+                                            &info.popular_tracks
+                                        };
+                                        if !tracks_to_play.is_empty() {
+                                            let play_pop_btn = egui::Button::new(
+                                                egui::RichText::new("▶  Слушать исполнителя")
+                                                    .font(FontId::proportional(14.0))
+                                                    .color(Color32::BLACK)
+                                                    .strong(),
+                                            )
+                                            .fill(Color32::from_rgb(255, 204, 0))
+                                            .rounding(Rounding::same(16.0))
+                                            .min_size(Vec2::new(190.0, 34.0));
+
+                                            if ui.add(play_pop_btn).clicked() {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                                    tracks: tracks_to_play.clone(),
+                                                    start_index: 0,
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(12.0);
+
+                                // Переключатель подвкладок исполнителя: "🔥 Обзор и альбомы" / "🎵 Все треки"
+                                ui.horizontal(|ui| {
+                                    let overview_btn = egui::Button::new(
+                                        egui::RichText::new("🔥 Обзор и альбомы")
+                                            .font(FontId::proportional(14.5))
+                                            .color(if !self.artist_show_all_tracks {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(140, 145, 160)
+                                            })
+                                            .strong(),
+                                    )
+                                    .fill(if !self.artist_show_all_tracks {
+                                        Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                    })
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(155.0, 30.0));
+
+                                    if ui.add(overview_btn).clicked() {
+                                        self.artist_show_all_tracks = false;
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    let all_tracks_btn = egui::Button::new(
+                                        egui::RichText::new(format!("🎵 Все треки ({})", info.all_tracks.len()))
+                                            .font(FontId::proportional(14.5))
+                                            .color(if self.artist_show_all_tracks {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(140, 145, 160)
+                                            })
+                                            .strong(),
+                                    )
+                                    .fill(if self.artist_show_all_tracks {
+                                        Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                    })
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(155.0, 30.0));
+
+                                    if ui.add(all_tracks_btn).clicked() {
+                                        self.artist_show_all_tracks = true;
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                let mut open_alb_id = None;
+                                let mut open_co_artist_id = None;
+                                let mut pop_play_idx = None;
+                                let mut pop_toggle_like = None;
+
+                                if self.artist_show_all_tracks {
+                                    // Полный виртуализированный список всех треков исполнителя
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.set_min_height(24.0);
+                                        ui.add_sized(Vec2::new(32.0, 20.0), egui::Label::new(egui::RichText::new("#").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.add_sized(Vec2::new(36.0, 20.0), egui::Label::new(""));
+                                        ui.add_sized(Vec2::new(205.0, 20.0), egui::Label::new(egui::RichText::new("НАЗВАНИЕ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.add_sized(Vec2::new(165.0, 20.0), egui::Label::new(egui::RichText::new("ИСПОЛНИТЕЛЬ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.add_sized(Vec2::new(145.0, 20.0), egui::Label::new(egui::RichText::new("АЛЬБОМ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0))));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add_space(16.0);
+                                            ui.label(egui::RichText::new("ВРЕМЯ").color(Color32::from_rgb(100, 105, 120)).font(FontId::proportional(12.0)));
+                                        });
+                                    });
+                                    ui.separator();
+
+                                    let row_height = 42.0;
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_height, info.all_tracks.len(), |ui, row_range| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                                            for i in row_range {
+                                                let track = &info.all_tracks[i];
+                                                let (play_clicked, like_clicked, clicked_alb, clicked_art) =
+                                                    self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                if like_clicked {
+                                                    pop_toggle_like = Some(track.clone());
+                                                }
+                                                if let Some(alb_id) = clicked_alb {
+                                                    open_alb_id = Some(alb_id);
+                                                }
+                                                if let Some(art_id) = clicked_art {
+                                                    open_co_artist_id = Some(art_id);
+                                                }
+                                                if play_clicked {
+                                                    pop_play_idx = Some(i);
+                                                }
+                                            }
+                                        });
+
+                                    if let Some(idx) = pop_play_idx {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                            tracks: info.all_tracks.clone(),
+                                            start_index: idx,
+                                        });
+                                    }
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // 1. Популярные треки
+                                            if !info.popular_tracks.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Популярные треки")
+                                                            .font(FontId::proportional(18.0))
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    );
+                                                    ui.add_space(12.0);
+                                                    if info.all_tracks.len() > 10 {
+                                                        let show_all_btn = egui::Button::new(
+                                                            egui::RichText::new(format!("Показать все ({}) ➡", info.all_tracks.len()))
+                                                                .font(FontId::proportional(13.0))
+                                                                .color(Color32::from_rgb(255, 204, 0)),
+                                                        )
+                                                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 24))
+                                                        .rounding(Rounding::same(6.0));
+                                                        if ui.add(show_all_btn).clicked() {
+                                                            self.artist_show_all_tracks = true;
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(8.0);
+
+                                                for (i, track) in info.popular_tracks.iter().take(10).enumerate() {
+                                                    let (play_clicked, like_clicked, clicked_alb, clicked_art) =
+                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                    if like_clicked {
+                                                        pop_toggle_like = Some(track.clone());
+                                                    }
+                                                    if let Some(alb_id) = clicked_alb {
+                                                        open_alb_id = Some(alb_id);
+                                                    }
+                                                    if let Some(art_id) = clicked_art {
+                                                        open_co_artist_id = Some(art_id);
+                                                    }
+                                                    if play_clicked {
+                                                        pop_play_idx = Some(i);
+                                                    }
+                                                }
+
+                                                ui.add_space(20.0);
+                                            }
+
+                                            // 2. Альбомы (Дискография)
+                                            if !info.albums.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Альбомы и синглы")
+                                                        .font(FontId::proportional(18.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(10.0);
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+
+                                                    for alb in info.albums.iter().chain(info.also_albums.iter()) {
+                                                        let card_w = 160.0;
+                                                        let card_h = 215.0;
+
+                                                        let frame = egui::Frame::none()
+                                                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                            .rounding(Rounding::same(8.0))
+                                                            .inner_margin(egui::Margin::same(10.0));
+
+                                                        let card_resp = frame.show(ui, |ui| {
+                                                            ui.set_width(card_w);
+                                                            ui.set_height(card_h);
+                                                            ui.vertical(|ui| {
+                                                                let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(140.0, 140.0));
+                                                                let mut rendered_cover = false;
+                                                                if let Some(c_url) = alb.cover_url(200) {
+                                                                    if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                        ui.painter().image(
+                                                                            tex.id(),
+                                                                            cover_rect,
+                                                                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                            Color32::WHITE,
+                                                                        );
+                                                                        rendered_cover = true;
+                                                                    }
+                                                                }
+                                                                if !rendered_cover {
+                                                                    ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                                                    ui.painter().text(
+                                                                        cover_rect.center(),
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        "💿",
+                                                                        FontId::proportional(36.0),
+                                                                        Color32::from_rgb(255, 204, 0),
+                                                                    );
+                                                                }
+                                                                ui.allocate_exact_size(Vec2::new(140.0, 140.0), egui::Sense::hover());
+
+                                                                ui.add_space(8.0);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(alb.title_or_default())
+                                                                            .font(FontId::proportional(13.5))
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                let year_text = alb.year.map(|y| y.to_string()).unwrap_or_else(|| "Альбом".to_string());
+                                                                ui.label(
+                                                                    egui::RichText::new(format!("{} • {} тр.", year_text, alb.track_count))
+                                                                        .font(FontId::proportional(11.5))
+                                                                        .color(Color32::from_rgb(140, 145, 160)),
+                                                                );
+                                                            });
+                                                        });
+
+                                                        if card_resp.response.interact(egui::Sense::click()).clicked() {
+                                                            if let Some(id) = alb.id_u64() {
+                                                                open_alb_id = Some(id);
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+
+                                    if let Some(idx) = pop_play_idx {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                            tracks: info.popular_tracks.clone(),
+                                            start_index: idx,
+                                        });
+                                    }
+                                }
+
+                                if let Some(t) = pop_toggle_like {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                }
+                                if let Some(alb_id) = open_alb_id {
+                                    self.open_album(alb_id);
+                                }
+                                if let Some(art_id) = open_co_artist_id {
+                                    self.open_artist(art_id);
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Исполнитель не выбран.")
+                                        .color(Color32::from_rgb(150, 155, 170)),
+                                );
+                            }
+                        });
+                    }
+                    Tab::Settings => {
+                        ui.vertical(|ui| {
+                            ui.add_space(20.0);
+                            ui.label(
+                                egui::RichText::new("Настройки плеера")
+                                    .font(FontId::proportional(22.0))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            );
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(format!("Статус движка: {}", self.status_text))
+                                    .color(Color32::from_rgb(160, 165, 180)),
+                            );
+                        });
+                    }
+                }
+            });
+    }
+}
+
+impl DesktopApp {
+    fn render_hud_mode(&mut self, ctx: &egui::Context) {
+        // 1. Расчет плавной анимации раскрытия капсулы (Debounce 700 мс при уходе мыши)
+        let now = Instant::now();
+        let target_progress = if self.hud_is_hovered {
+            self.hud_last_hover_time = now;
+            1.0
+        } else if now.duration_since(self.hud_last_hover_time) < Duration::from_millis(700) {
+            1.0
+        } else {
+            0.0
+        };
+
+        let dt = ctx.input(|i| i.stable_dt).min(0.08);
+        let speed = 7.2;
+        self.hud_anim_progress += (target_progress - self.hud_anim_progress) * (1.0 - (-speed * dt).exp());
+        if (self.hud_anim_progress - target_progress).abs() < 0.003 {
+            self.hud_anim_progress = target_progress;
+        }
+
+        if (self.hud_anim_progress - target_progress).abs() > 0.001 || self.hud_is_hovered {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
+        // 2. Геометрия симметричной плавающей капсулы (pill)
+        let screen_rect = ctx.available_rect();
+        let center = screen_rect.center();
+
+        let collapsed_w = 52.0;
+        let expanded_w = 360.0;
+        let card_w = egui::lerp(collapsed_w..=expanded_w, self.hud_anim_progress);
+        let card_h = 52.0;
+        let card_rounding = Rounding::same(card_h / 2.0);
+
+        let card_rect = Rect::from_center_size(Pos2::new(center.x, center.y - 4.0), Vec2::new(card_w, card_h));
+
+        // Отслеживание наведения мыши и перетаскивания (Drag)
+        let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
+        self.hud_is_hovered = mouse_pos.map_or(false, |pos| card_rect.contains(pos));
+
+        if self.hud_is_hovered && ctx.input(|i| i.pointer.primary_down() && i.pointer.delta().length() > 0.5) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let mut switch_back = false;
+
+        // 3. Отрисовка Аутентичного Стекла (.craft-glass)
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            // Мягкая нейтральная глубинная тень
+            ui.painter().rect_filled(
+                card_rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
+                card_rounding,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 18),
+            );
+            ui.painter().rect_filled(
+                card_rect.translate(Vec2::new(0.0, 6.0)).expand(2.5),
+                card_rounding,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 12),
+            );
+
+            // Полупрозрачное молочное стекло (~45-55% альфа)
+            let glass_alpha = (108.0 + 28.0 * self.hud_anim_progress) as u8;
+            let glass_bg = Color32::from_rgba_unmultiplied(252, 253, 255, glass_alpha);
+            let glass_border = Color32::from_rgba_unmultiplied(0, 0, 0, 24);
+
+            ui.painter().rect(
+                card_rect,
+                card_rounding,
+                glass_bg,
+                Stroke::new(1.0, glass_border),
+            );
+
+            // Верхний внутренний блик фаски полированного стекла
+            let highlight_rect = card_rect.shrink(1.0);
+            let highlight_stroke = Color32::from_rgba_unmultiplied(255, 255, 255, 190);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(highlight_rect.min.x + 18.0, highlight_rect.min.y + 0.5),
+                    Pos2::new(highlight_rect.max.x - 18.0, highlight_rect.min.y + 0.5),
+                ],
+                Stroke::new(1.0, highlight_stroke),
+            );
+
+            // Отрисовка содержимого с клиппингом по границам капсулы
+            ui.set_clip_rect(card_rect);
+
+            if self.hud_anim_progress < 0.25 {
+                // === СОСТОЯНИЕ ПОКОЯ: ИКОНКА ЯНДЕКС МУЗЫКИ ===
+                let icon_fade = (1.0 - self.hud_anim_progress / 0.25).clamp(0.0, 1.0);
+                let icon_alpha_u8 = (icon_fade * 255.0) as u8;
+                let icon_size = Vec2::new(38.0, 38.0);
+                let icon_rect = Rect::from_center_size(card_rect.center(), icon_size);
+
+                if let Some(tex) = &self.yandex_icon_texture {
+                    ui.painter().image(
+                        tex.id(),
+                        icon_rect,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha(icon_alpha_u8),
+                    );
+                } else {
+                    ui.painter().text(
+                        card_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "☀️",
+                        FontId::proportional(26.0),
+                        Color32::from_rgb(255, 204, 0),
+                    );
+                }
+
+                // Индикатор статуса воспроизведения (пилюля под иконкой)
+                let pill_center = Pos2::new(card_rect.center().x, card_rect.max.y + 5.5);
+                let pill_rect = Rect::from_center_size(pill_center, Vec2::new(14.0, 3.5));
+                let pill_color = if self.is_playing {
+                    Color32::from_rgb(255, 204, 0)
+                } else {
+                    Color32::from_rgba_unmultiplied(90, 95, 110, icon_alpha_u8.min(160))
+                };
+                ui.painter().rect_filled(pill_rect, Rounding::same(2.0), pill_color);
+
+            } else {
+                // === РАЗВЕРНУТОЕ СОСТОЯНИЕ: СТЕКЛЯННАЯ КАРТОЧКА ===
+                let text_alpha = ((self.hud_anim_progress - 0.25) / 0.50).clamp(0.0, 1.0);
+                let text_alpha_u8 = (text_alpha * 255.0) as u8;
+
+                let btns_alpha = ((self.hud_anim_progress - 0.72) / 0.28).clamp(0.0, 1.0);
+                let btns_alpha_u8 = (btns_alpha * 255.0) as u8;
+
+                let inner_rect = Rect::from_min_max(
+                    Pos2::new(card_rect.min.x + 14.0, card_rect.min.y + 6.0),
+                    Pos2::new(card_rect.max.x - 10.0, card_rect.max.y - 6.0),
+                );
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+
+                        // Обложка трека (40x40 px)
+                        let cover_size = Vec2::new(40.0, 40.0);
+                        let (cover_rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
+
+                        let mut rendered_thumb = false;
+                        if let Some(cover_url) = &self.current_cover_url {
+                            if let Some(tex) = self.image_cache.get_or_load(cover_url) {
+                                ui.painter().rect_filled(cover_rect, Rounding::same(9.0), Color32::from_rgb(220, 224, 235));
+                                ui.painter().image(
+                                    tex.id(),
+                                    cover_rect,
+                                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(text_alpha_u8),
+                                );
+                                rendered_thumb = true;
+                            }
+                        }
+                        if !rendered_thumb {
+                            if let Some(tex) = &self.yandex_icon_texture {
+                                ui.painter().image(
+                                    tex.id(),
+                                    cover_rect,
+                                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(text_alpha_u8),
+                                );
+                            } else {
+                                ui.painter().rect_filled(cover_rect, Rounding::same(9.0), Color32::from_rgb(255, 204, 0));
+                            }
+                        }
+
+                        // Текст трека и артиста
+                        ui.vertical(|ui| {
+                            ui.set_width(140.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+
+                            let title = if self.current_title.chars().count() > 18 {
+                                format!("{}...", self.current_title.chars().take(17).collect::<String>())
+                            } else {
+                                self.current_title.clone()
+                            };
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .color(Color32::from_rgba_unmultiplied(18, 20, 26, text_alpha_u8))
+                                    .font(FontId::proportional(13.5))
+                                    .strong(),
+                            );
+
+                            let artist = if self.current_artist.chars().count() > 22 {
+                                format!("{}...", self.current_artist.chars().take(21).collect::<String>())
+                            } else {
+                                self.current_artist.clone()
+                            };
+                            ui.label(
+                                egui::RichText::new(artist)
+                                    .color(Color32::from_rgba_unmultiplied(95, 100, 115, text_alpha_u8))
+                                    .font(FontId::proportional(11.5)),
+                            );
+                        });
+
+                        // Кнопки управления (при btns_alpha > 0.05)
+                        if btns_alpha > 0.05 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+
+                                // Prev
+                                let prev_btn = egui::Button::new(
+                                    egui::RichText::new("⏮")
+                                        .size(13.0)
+                                        .color(Color32::from_rgba_unmultiplied(25, 28, 35, btns_alpha_u8)),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, (14.0 * btns_alpha) as u8))
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(26.0, 26.0));
+                                if ui.add(prev_btn).clicked() {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::PreviousTrack);
+                                }
+
+                                // Play/Pause
+                                let play_icon = if self.is_playing { "⏸" } else { "▶" };
+                                let yellow = Color32::from_rgba_unmultiplied(255, 204, 0, btns_alpha_u8);
+                                let play_btn = egui::Button::new(
+                                    egui::RichText::new(play_icon)
+                                        .size(14.0)
+                                        .color(Color32::from_black_alpha(btns_alpha_u8))
+                                        .strong(),
+                                )
+                                .fill(yellow)
+                                .rounding(Rounding::same(14.0))
+                                .min_size(Vec2::new(28.0, 28.0));
+                                if ui.add(play_btn).clicked() {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
+                                }
+
+                                // Next
+                                let next_btn = egui::Button::new(
+                                    egui::RichText::new("⏭")
+                                        .size(13.0)
+                                        .color(Color32::from_rgba_unmultiplied(25, 28, 35, btns_alpha_u8)),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, (14.0 * btns_alpha) as u8))
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(26.0, 26.0));
+                                if ui.add(next_btn).clicked() {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::NextTrack);
+                                }
+
+                                // Кнопка разворота в полное окно (🗖)
+                                let expand_btn = egui::Button::new(
+                                    egui::RichText::new("🗖")
+                                        .size(12.0)
+                                        .color(Color32::from_rgba_unmultiplied(35, 40, 50, btns_alpha_u8)),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, (14.0 * btns_alpha) as u8))
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(26.0, 26.0));
+                                if ui.add(expand_btn).on_hover_text("Развернуть полный плеер (F11)").clicked() {
+                                    switch_back = true;
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        });
+
+        if switch_back {
+            self.switch_to_full(ctx);
+        }
+    }
+}

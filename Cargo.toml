@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "hud",
+    "desktop",
+]
+resolver = "2"
