@@ -13,6 +13,18 @@ use core::auth;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== YaMusic Desktop: Native Rust Client ===");
 
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(AppID: *const u16) -> i32;
+        }
+        let app_id: Vec<u16> = "ru.yandex.desktop.music\0".encode_utf16().collect();
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--auth-url" {
         println!("URL для получения токена в браузере:");

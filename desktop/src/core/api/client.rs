@@ -161,12 +161,14 @@ impl YandexApiClient {
         Ok(info)
     }
 
-    /// Запрашивает следующую пачку треков для радиостанции «Моя Волна» (user:onyourwave)
-    pub async fn get_wave_tracks(
+    /// Запрашивает следующую пачку треков для любой станции Rotor API
+    /// (например, "user:onyourwave", "genre:rock", "genre:pop", "artist:41126", "activity:work" и т.д.)
+    pub async fn get_station_tracks(
         &self,
+        station_id: &str,
         prev_track_id: Option<&str>,
     ) -> Result<StationTracksResult, ApiError> {
-        let url = format!("{BASE_URL}/rotor/station/user:onyourwave/tracks");
+        let url = format!("{BASE_URL}/rotor/station/{station_id}/tracks");
         let mut req = self.client.get(&url).query(&[("settings2", "true")]);
         if let Some(prev) = prev_track_id {
             req = req.query(&[("queue", prev)]);
@@ -174,6 +176,14 @@ impl YandexApiClient {
         let resp = req.send().await?.error_for_status()?;
         let body: ApiResponse<StationTracksResult> = resp.json().await?;
         Ok(body.result)
+    }
+
+    /// Запрашивает следующую пачку треков для стандартной «Моей Волны» (user:onyourwave)
+    pub async fn get_wave_tracks(
+        &self,
+        prev_track_id: Option<&str>,
+    ) -> Result<StationTracksResult, ApiError> {
+        self.get_station_tracks("user:onyourwave", prev_track_id).await
     }
 
     /// Получает список вариантов загрузки трека (битрейты, кодеки)
@@ -217,11 +227,16 @@ impl YandexApiClient {
         Ok(bytes.to_vec())
     }
 
-    /// Отправляет feedback-событие для обучения «Моей Волны»
-    pub async fn send_feedback(&self, event: &FeedbackEvent<'_>) -> Result<(), ApiError> {
-        let url = format!("{BASE_URL}/rotor/station/user:onyourwave/feedback");
+    /// Отправляет feedback-событие для обучения «Моей Волны» по конкретной станции
+    pub async fn send_station_feedback(&self, station_id: &str, event: &FeedbackEvent<'_>) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/rotor/station/{station_id}/feedback");
         let _ = self.client.post(&url).json(event).send().await?;
         Ok(())
+    }
+
+    /// Отправляет feedback-событие для обучения «Моей Волны»
+    pub async fn send_feedback(&self, event: &FeedbackEvent<'_>) -> Result<(), ApiError> {
+        self.send_station_feedback("user:onyourwave", event).await
     }
 
     /// Ставит лайк треку (добавляет в «Мне нравится»)

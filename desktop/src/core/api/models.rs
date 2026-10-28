@@ -69,6 +69,109 @@ pub struct SequenceItem {
     pub liked: Option<bool>,
 }
 
+/// Описание радиостанции / режима Моей Волны:
+/// - Персональная «Моя Волна» (`user:onyourwave`)
+/// - Радио по артисту (`artist:{artist_id}`) — треки исполнителя и похожих музыкантов
+/// - Радио по жанру (`genre:{genre_id}`)
+/// - Радио по настроению (`mood:{mood_id}`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaveStation {
+    /// Основная персональная «Моя Волна»
+    MyWave,
+    /// Радио по конкретному исполнителю («как этот исполнитель»)
+    Artist { id: u64, name: String },
+    /// Радио по музыкальному жанру
+    Genre { id: String, name: String, icon: String },
+    /// Радио по настроению
+    Mood { id: String, name: String, icon: String },
+    /// Радио по занятию
+    Activity { id: String, name: String, icon: String },
+}
+
+impl Default for WaveStation {
+    fn default() -> Self {
+        Self::MyWave
+    }
+}
+
+impl WaveStation {
+    pub fn station_id(&self) -> String {
+        match self {
+            Self::MyWave => "user:onyourwave".to_string(),
+            Self::Artist { id, .. } => format!("artist:{id}"),
+            Self::Genre { id, .. } => format!("genre:{id}"),
+            Self::Mood { id, .. } => format!("mood:{id}"),
+            Self::Activity { id, .. } => format!("activity:{id}"),
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::MyWave => "Моя Волна".to_string(),
+            Self::Artist { name, .. } => format!("Радио: {name}"),
+            Self::Genre { name, .. } => format!("Волна: {name}"),
+            Self::Mood { name, .. } => format!("Настроение: {name}"),
+            Self::Activity { name, .. } => format!("Занятие: {name}"),
+        }
+    }
+
+    pub fn subtitle(&self) -> String {
+        match self {
+            Self::MyWave => "Бесконечный персональный поток музыки под ваш вкус".to_string(),
+            Self::Artist { name, .. } => format!("Бесконечный поток: треки {name} и похожих исполнителей"),
+            Self::Genre { name, .. } => format!("Бесконечный радиопоток в жанре {name}"),
+            Self::Mood { name, .. } => format!("Музыка под настроение: {name}"),
+            Self::Activity { name, .. } => format!("Музыка для занятия: {name}"),
+        }
+    }
+
+    pub fn icon(&self) -> &str {
+        match self {
+            Self::MyWave => "🌊",
+            Self::Artist { .. } => "♪",
+            Self::Genre { icon, .. } => icon.as_str(),
+            Self::Mood { icon, .. } => icon.as_str(),
+            Self::Activity { icon, .. } => icon.as_str(),
+        }
+    }
+
+    pub fn is_my_wave(&self) -> bool {
+        matches!(self, Self::MyWave)
+    }
+
+    /// Популярные жанровые станции
+    pub fn popular_genres() -> Vec<WaveStation> {
+        vec![
+            WaveStation::Genre { id: "allrock".into(), name: "Рок".into(), icon: "🎸".into() },
+            WaveStation::Genre { id: "pop".into(), name: "Поп".into(), icon: "✨".into() },
+            WaveStation::Genre { id: "rap".into(), name: "Рэп и хип-хоп".into(), icon: "🎤".into() },
+            WaveStation::Genre { id: "electronics".into(), name: "Электроника".into(), icon: "🎹".into() },
+            WaveStation::Genre { id: "metal".into(), name: "Метал".into(), icon: "⚡".into() },
+            WaveStation::Genre { id: "indie".into(), name: "Инди".into(), icon: "🌿".into() },
+            WaveStation::Genre { id: "dance".into(), name: "Танцевальная".into(), icon: "🪩".into() },
+            WaveStation::Genre { id: "jazz".into(), name: "Джаз".into(), icon: "🎷".into() },
+            WaveStation::Genre { id: "rnb".into(), name: "R&B".into(), icon: "💔".into() },
+            WaveStation::Genre { id: "punk".into(), name: "Панк".into(), icon: "🥁".into() },
+            WaveStation::Genre { id: "blues".into(), name: "Блюз".into(), icon: "🎺".into() },
+            WaveStation::Genre { id: "classical".into(), name: "Классика".into(), icon: "🎻".into() },
+            WaveStation::Genre { id: "reggae".into(), name: "Регги".into(), icon: "🌴".into() },
+            WaveStation::Genre { id: "soundtrack".into(), name: "Саундтреки".into(), icon: "🎬".into() },
+            WaveStation::Genre { id: "ambient".into(), name: "Эмбиент".into(), icon: "🌌".into() },
+        ]
+    }
+
+    /// Популярные станции по настроению
+    pub fn popular_moods() -> Vec<WaveStation> {
+        vec![
+            WaveStation::Mood { id: "energetic".into(), name: "Бодрое".into(), icon: "⚡".into() },
+            WaveStation::Mood { id: "happy".into(), name: "Весёлое".into(), icon: "😄".into() },
+            WaveStation::Mood { id: "calm".into(), name: "Спокойное".into(), icon: "☕".into() },
+            WaveStation::Mood { id: "sad".into(), name: "Грустное".into(), icon: "🌧".into() },
+            WaveStation::Mood { id: "dark".into(), name: "Мрачное".into(), icon: "🌑".into() },
+        ]
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct Playlist {
     pub uid: Option<u64>,
@@ -581,4 +684,68 @@ pub enum FeedbackEvent<'a> {
         #[serde(rename = "batchId")]
         batch_id: &'a str,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_station_ids_and_titles() {
+        let my_wave = WaveStation::MyWave;
+        assert_eq!(my_wave.station_id(), "user:onyourwave");
+        assert!(my_wave.is_my_wave());
+        assert_eq!(my_wave.display_title(), "Моя Волна");
+        assert_eq!(my_wave.icon(), "🌊");
+
+        let artist_station = WaveStation::Artist {
+            id: 41126,
+            name: "Linkin Park".to_string(),
+        };
+        assert_eq!(artist_station.station_id(), "artist:41126");
+        assert!(!artist_station.is_my_wave());
+        assert_eq!(artist_station.display_title(), "Радио: Linkin Park");
+        assert_eq!(artist_station.icon(), "♪");
+
+        let genre_station = WaveStation::Genre {
+            id: "allrock".to_string(),
+            name: "Рок".to_string(),
+            icon: "🎸".to_string(),
+        };
+        assert_eq!(genre_station.station_id(), "genre:allrock");
+        assert_eq!(genre_station.display_title(), "Волна: Рок");
+        assert_eq!(genre_station.icon(), "🎸");
+
+        let mood_station = WaveStation::Mood {
+            id: "energetic".to_string(),
+            name: "Бодрое".to_string(),
+            icon: "⚡".to_string(),
+        };
+        assert_eq!(mood_station.station_id(), "mood:energetic");
+        assert_eq!(mood_station.display_title(), "Настроение: Бодрое");
+        assert_eq!(mood_station.icon(), "⚡");
+    }
+
+    #[test]
+    fn test_popular_stations_non_empty() {
+        let genres = WaveStation::popular_genres();
+        assert!(genres.len() >= 10);
+        assert!(genres.iter().any(|g| g.station_id() == "genre:allrock"));
+        assert!(genres.iter().any(|g| g.station_id() == "genre:rap"));
+
+        let moods = WaveStation::popular_moods();
+        assert!(moods.len() >= 4);
+        assert!(moods.iter().any(|m| m.station_id() == "mood:energetic"));
+    }
+
+    #[test]
+    fn test_wave_station_serde() {
+        let st = WaveStation::Artist {
+            id: 12345,
+            name: "Queen".into(),
+        };
+        let json = serde_json::to_string(&st).expect("serialize");
+        let parsed: WaveStation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(st, parsed);
+    }
 }

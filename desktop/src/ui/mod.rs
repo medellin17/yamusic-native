@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::core::api::{Album, ArtistBriefInfo, Playlist, SearchResult, Track};
+use crate::core::api::{Album, ArtistBriefInfo, Playlist, SearchResult, Track, WaveStation};
 use crate::core::audio::{PlaybackMode, PlayerCommand, PlayerEvent};
 use image_cache::ImageCache;
 
@@ -52,6 +52,13 @@ pub enum CollectionSubTab {
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
+pub enum WaveSubTab {
+    Genres,
+    Moods,
+    Artists,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Tab {
     MyWave,
     Search,
@@ -65,6 +72,8 @@ pub enum Tab {
 struct NavSnapshot {
     active_tab: Tab,
     collection_subtab: CollectionSubTab,
+    wave_subtab: WaveSubTab,
+    current_station: WaveStation,
     selected_playlist: Option<(Playlist, Vec<Track>)>,
     selected_album: Option<(Album, Vec<Track>)>,
     selected_artist: Option<ArtistBriefInfo>,
@@ -79,6 +88,8 @@ pub struct DesktopApp {
 
     // Контекст и состояние воспроизведения
     playback_mode: PlaybackMode,
+    current_station: WaveStation,
+    wave_subtab: WaveSubTab,
     current_title: String,
     current_artist: String,
     current_track: Option<Track>,
@@ -141,6 +152,11 @@ pub struct DesktopApp {
     // Активный раздел
     active_tab: Tab,
     status_text: String,
+
+    #[cfg(target_os = "windows")]
+    smtc: Option<crate::core::smtc::SmtcService>,
+    smtc_cover_tx: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
+    smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -319,10 +335,14 @@ impl DesktopApp {
         // Запускаем фоновую синхронизацию любимых треков для отображения сердечек
         let _ = player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
 
+        let (smtc_cover_tx, smtc_cover_rx) = std::sync::mpsc::channel();
+
         Self {
             player_cmd_tx,
             player_event_rx,
             playback_mode: PlaybackMode::Wave,
+            current_station: WaveStation::MyWave,
+            wave_subtab: WaveSubTab::Genres,
             current_title: "Моя Волна".to_string(),
             current_artist: "Яндекс Музыка".to_string(),
             current_track: None,
@@ -367,6 +387,11 @@ impl DesktopApp {
             yandex_icon_texture: None,
             active_tab: Tab::MyWave,
             status_text: "Синхронизация библиотеки...".to_string(),
+
+            #[cfg(target_os = "windows")]
+            smtc: None,
+            smtc_cover_tx,
+            smtc_cover_rx,
         }
     }
 
@@ -374,6 +399,8 @@ impl DesktopApp {
         NavSnapshot {
             active_tab: self.active_tab,
             collection_subtab: self.collection_subtab,
+            wave_subtab: self.wave_subtab,
+            current_station: self.current_station.clone(),
             selected_playlist: self.selected_playlist.clone(),
             selected_album: self.selected_album.clone(),
             selected_artist: self.selected_artist.clone(),
@@ -386,6 +413,8 @@ impl DesktopApp {
     fn restore_nav_snapshot(&mut self, snap: NavSnapshot) {
         self.active_tab = snap.active_tab;
         self.collection_subtab = snap.collection_subtab;
+        self.wave_subtab = snap.wave_subtab;
+        self.current_station = snap.current_station;
         self.selected_playlist = snap.selected_playlist;
         self.selected_album = snap.selected_album;
         self.selected_artist = snap.selected_artist;
@@ -918,7 +947,39 @@ impl eframe::App for DesktopApp {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Инициализация Windows SMTC при первом появлении окна
+        #[cfg(target_os = "windows")]
+        if self.smtc.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+                    match crate::core::smtc::SmtcService::new(hwnd, self.player_cmd_tx.clone()) {
+                        Ok(mut smtc) => {
+                            println!("[OK] Windows SMTC (System Media Transport Controls) успешно подключен.");
+                            if let Some(track) = &self.current_track {
+                                smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
+                                smtc.set_playback(self.is_playing, self.position);
+                            }
+                            self.smtc = Some(smtc);
+                        }
+                        Err(e) => {
+                            eprintln!("[WARN] Не удалось инициализировать SMTC: {e}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Прием локально предзагруженных файлов обложек для SMTC
+        while let Ok((track_id, path)) = self.smtc_cover_rx.try_recv() {
+            #[cfg(target_os = "windows")]
+            if let Some(smtc) = &mut self.smtc {
+                smtc.apply_local_cover(&track_id, &path);
+            }
+        }
+
         // Обновляем загруженные GPU-текстуры обложек
         self.image_cache.update(ctx);
         self.ensure_yandex_icon(ctx);
@@ -931,11 +992,16 @@ impl eframe::App for DesktopApp {
                     self.current_track_id = Some(track.id_string());
                     self.current_title = track.title.clone();
                     self.current_cover_url = track.cover_url(200);
-                    self.current_track = Some(track);
+                    self.current_track = Some(track.clone());
                     self.duration = duration;
                     self.is_playing = true;
                     self.position = Duration::ZERO;
                     self.is_seeking = false;
+
+                    #[cfg(target_os = "windows")]
+                    if let Some(smtc) = &mut self.smtc {
+                        smtc.set_track(&track, duration, Some(self.smtc_cover_tx.clone()));
+                    }
                 }
                 PlayerEvent::LikedTracksLoaded(tracks) => {
                     self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
@@ -957,13 +1023,26 @@ impl eframe::App for DesktopApp {
                 }
                 PlayerEvent::PlaybackStateChanged { is_playing } => {
                     self.is_playing = is_playing;
+
+                    #[cfg(target_os = "windows")]
+                    if let Some(smtc) = &mut self.smtc {
+                        smtc.set_playback(is_playing, self.position);
+                    }
                 }
                 PlayerEvent::ModeChanged(mode) => {
                     self.playback_mode = mode;
                 }
+                PlayerEvent::StationChanged(station) => {
+                    self.current_station = station;
+                }
                 PlayerEvent::PositionUpdated(pos) => {
                     if !self.is_seeking {
                         self.position = pos;
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    if let Some(smtc) = &mut self.smtc {
+                        smtc.update_position_throttled(self.is_playing, pos);
                     }
                 }
                 PlayerEvent::VolumeChanged(v) => {
@@ -1394,7 +1473,12 @@ impl eframe::App for DesktopApp {
                             }
                             let mode_badge = match self.playback_mode {
                                 PlaybackMode::Wave => {
-                                    egui::RichText::new("• 🌊 Волна")
+                                    let badge_text = if self.current_station.is_my_wave() {
+                                        "• 🌊 Волна".to_string()
+                                    } else {
+                                        format!("• {} {}", self.current_station.icon(), self.current_station.display_title())
+                                    };
+                                    egui::RichText::new(badge_text)
                                         .font(FontId::proportional(11.0))
                                         .color(Color32::from_rgb(255, 204, 0))
                                 }
@@ -1577,107 +1661,313 @@ impl eframe::App for DesktopApp {
                 ui.add_space(24.0);
                 match self.active_tab {
                     Tab::MyWave => {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new("Моя Волна")
-                                    .font(FontId::proportional(34.0))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Бесконечный персональный поток музыки под ваше настроение")
-                                    .font(FontId::proportional(14.0))
-                                    .color(Color32::from_rgb(130, 135, 150)),
-                            );
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.current_station.display_title())
+                                            .font(FontId::proportional(32.0))
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(self.current_station.subtitle())
+                                            .font(FontId::proportional(14.0))
+                                            .color(Color32::from_rgb(130, 135, 150)),
+                                    );
 
-                            ui.add_space(32.0);
+                                    ui.add_space(26.0);
 
-                            // Визуальный интерактивный диск «Моей Волны»
-                            let (rect, disc_resp) = ui.allocate_exact_size(Vec2::new(200.0, 200.0), egui::Sense::click());
-                            if disc_resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
+                                    // Визуальный интерактивный диск «Моей Волны»
+                                    let (rect, disc_resp) =
+                                        ui.allocate_exact_size(Vec2::new(190.0, 190.0), egui::Sense::click());
+                                    if disc_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
 
-                            let is_wave_active = self.playback_mode == PlaybackMode::Wave;
+                                    let is_wave_active = self.playback_mode == PlaybackMode::Wave;
 
-                            // Аура свечения
-                            let glow_alpha = if disc_resp.hovered() { 32 } else { 16 };
-                            ui.painter().circle_filled(
-                                rect.center(),
-                                100.0,
-                                Color32::from_rgba_unmultiplied(255, 204, 0, glow_alpha),
-                            );
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                98.0,
-                                Stroke::new(if disc_resp.hovered() { 3.0 } else { 2.0 }, Color32::from_rgb(255, 204, 0)),
-                            );
+                                    // Аура свечения
+                                    let glow_alpha = if disc_resp.hovered() { 36 } else { 18 };
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        95.0,
+                                        Color32::from_rgba_unmultiplied(255, 204, 0, glow_alpha),
+                                    );
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        93.0,
+                                        Stroke::new(
+                                            if disc_resp.hovered() { 3.0 } else { 2.0 },
+                                            Color32::from_rgb(255, 204, 0),
+                                        ),
+                                    );
 
-                            let mut rendered_wave_art = false;
-                            if is_wave_active {
-                                if let Some(cover_url) = &self.current_cover_url {
-                                    if let Some(tex) = self.image_cache.get_or_load(cover_url) {
-                                        let inner_rect = Rect::from_center_size(rect.center(), Vec2::new(140.0, 140.0));
-                                        ui.painter().image(
-                                            tex.id(),
-                                            inner_rect,
-                                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                            Color32::WHITE,
+                                    let mut rendered_wave_art = false;
+                                    if is_wave_active {
+                                        if let Some(cover_url) = &self.current_cover_url {
+                                            if let Some(tex) = self.image_cache.get_or_load(cover_url) {
+                                                let inner_rect =
+                                                    Rect::from_center_size(rect.center(), Vec2::new(135.0, 135.0));
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    inner_rect,
+                                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                                rendered_wave_art = true;
+                                            }
+                                        }
+                                    }
+
+                                    if !rendered_wave_art {
+                                        let icon = if !is_wave_active {
+                                            if disc_resp.hovered() { "▶" } else { self.current_station.icon() }
+                                        } else if self.is_playing {
+                                            self.current_station.icon()
+                                        } else {
+                                            "▶"
+                                        };
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            icon,
+                                            FontId::proportional(52.0),
+                                            Color32::from_rgb(255, 204, 0),
                                         );
-                                        rendered_wave_art = true;
+                                    }
+
+                                    ui.add_space(26.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
+
+                                        let btn_text = if !is_wave_active {
+                                            if self.current_station.is_my_wave() {
+                                                "Включить Мою Волну"
+                                            } else {
+                                                "Включить эту станцию"
+                                            }
+                                        } else if self.is_playing {
+                                            "Остановить поток"
+                                        } else {
+                                            "Продолжить поток"
+                                        };
+
+                                        let start_wave_btn = egui::Button::new(
+                                            egui::RichText::new(btn_text)
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::BLACK)
+                                                .strong(),
+                                        )
+                                        .fill(Color32::from_rgb(255, 204, 0))
+                                        .rounding(Rounding::same(22.0))
+                                        .min_size(Vec2::new(190.0, 44.0));
+
+                                        let clicked_btn = ui.add(start_wave_btn).clicked();
+                                        let clicked_disc = disc_resp.clicked();
+
+                                        if clicked_btn || clicked_disc {
+                                            if !is_wave_active {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(
+                                                    self.current_station.clone(),
+                                                ));
+                                            } else {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
+                                            }
+                                        }
+
+                                        if !self.current_station.is_my_wave() {
+                                            let my_wave_btn = egui::Button::new(
+                                                egui::RichText::new("🌊  Вернуться к Моей Волне")
+                                                    .font(FontId::proportional(14.0))
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                                            .rounding(Rounding::same(22.0))
+                                            .min_size(Vec2::new(220.0, 44.0));
+
+                                            if ui.add(my_wave_btn).clicked() {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::PlayWave);
+                                            }
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(34.0);
+                                ui.separator();
+                                ui.add_space(18.0);
+
+                                // Каталог станций: Жанры, Настроения, Исполнители
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("Тематические станции и радио")
+                                            .font(FontId::proportional(18.0))
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    );
+
+                                    ui.add_space(20.0);
+
+                                    let mut render_wave_tab = |ui: &mut egui::Ui, name: &str, tab: WaveSubTab| {
+                                        let is_active = self.wave_subtab == tab;
+                                        let text_color = if is_active {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(140, 145, 160)
+                                        };
+                                        let bg_color = if is_active {
+                                            Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                        };
+
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(name)
+                                                .font(FontId::proportional(13.5))
+                                                .color(text_color)
+                                                .strong(),
+                                        )
+                                        .fill(bg_color)
+                                        .rounding(Rounding::same(8.0))
+                                        .min_size(Vec2::new(125.0, 30.0));
+
+                                        if ui.add(btn).clicked() {
+                                            self.wave_subtab = tab;
+                                        }
+                                    };
+
+                                    render_wave_tab(ui, "🎸  Жанры", WaveSubTab::Genres);
+                                    ui.add_space(8.0);
+                                    render_wave_tab(ui, "⚡  Настроения", WaveSubTab::Moods);
+                                    ui.add_space(8.0);
+                                    render_wave_tab(ui, "♪  По исполнителям", WaveSubTab::Artists);
+                                });
+
+                                ui.add_space(16.0);
+
+                                match self.wave_subtab {
+                                    WaveSubTab::Genres => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                            for station in WaveStation::popular_genres() {
+                                                let is_current = self.current_station == station;
+                                                let chip_label = match &station {
+                                                    WaveStation::Genre { icon, name, .. } => format!("{icon}  {name}"),
+                                                    _ => station.display_title(),
+                                                };
+
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(chip_label)
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(if is_current { Color32::BLACK } else { Color32::WHITE })
+                                                        .strong(),
+                                                )
+                                                .fill(if is_current {
+                                                    Color32::from_rgb(255, 204, 0)
+                                                } else {
+                                                    Color32::from_rgb(26, 28, 36)
+                                                })
+                                                .rounding(Rounding::same(12.0))
+                                                .min_size(Vec2::new(135.0, 42.0));
+
+                                                if ui.add(btn).clicked() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(station));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    WaveSubTab::Moods => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                            for station in WaveStation::popular_moods() {
+                                                let is_current = self.current_station == station;
+                                                let chip_label = match &station {
+                                                    WaveStation::Mood { icon, name, .. } => format!("{icon}  {name}"),
+                                                    _ => station.display_title(),
+                                                };
+
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(chip_label)
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(if is_current { Color32::BLACK } else { Color32::WHITE })
+                                                        .strong(),
+                                                )
+                                                .fill(if is_current {
+                                                    Color32::from_rgb(255, 204, 0)
+                                                } else {
+                                                    Color32::from_rgb(26, 28, 36)
+                                                })
+                                                .rounding(Rounding::same(12.0))
+                                                .min_size(Vec2::new(135.0, 42.0));
+
+                                                if ui.add(btn).clicked() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(station));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    WaveSubTab::Artists => {
+                                        let mut seen_ids = HashSet::new();
+                                        let mut artists_list = Vec::new();
+                                        for track in &self.liked_tracks {
+                                            for art in &track.artists {
+                                                if let Some(id) = art.id_u64() {
+                                                    if seen_ids.insert(id) {
+                                                        artists_list.push((id, art.name.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if artists_list.is_empty() {
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Здесь появятся ваши любимые артисты, когда загрузится коллекция треков.\nТакже вы можете открыть любого исполнителя через поиск и запустить «📻 Волна по артисту».",
+                                                )
+                                                .font(FontId::proportional(13.5))
+                                                .color(Color32::from_rgb(140, 145, 160)),
+                                            );
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                                for (art_id, art_name) in artists_list.into_iter().take(40) {
+                                                    let station = WaveStation::Artist {
+                                                        id: art_id,
+                                                        name: art_name.clone(),
+                                                    };
+                                                    let is_current = self.current_station == station;
+
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(format!("♪  {art_name}"))
+                                                            .font(FontId::proportional(13.5))
+                                                            .color(if is_current { Color32::BLACK } else { Color32::WHITE })
+                                                            .strong(),
+                                                    )
+                                                    .fill(if is_current {
+                                                        Color32::from_rgb(255, 204, 0)
+                                                    } else {
+                                                        Color32::from_rgb(26, 28, 36)
+                                                    })
+                                                    .rounding(Rounding::same(12.0))
+                                                    .min_size(Vec2::new(125.0, 38.0));
+
+                                                    if ui.add(btn).clicked() {
+                                                        let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(station));
+                                                    }
+                                                }
+                                            });
+                                        }
                                     }
                                 }
-                            }
 
-                            if !rendered_wave_art {
-                                let icon = if !is_wave_active {
-                                    if disc_resp.hovered() { "▶" } else { "🌊" }
-                                } else if self.is_playing {
-                                    "🌊"
-                                } else {
-                                    "▶"
-                                };
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    icon,
-                                    FontId::proportional(54.0),
-                                    Color32::from_rgb(255, 204, 0),
-                                );
-                            }
-
-                            ui.add_space(34.0);
-
-                            let btn_text = if !is_wave_active {
-                                "Включить Мою Волну"
-                            } else if self.is_playing {
-                                "Остановить волну"
-                            } else {
-                                "Продолжить волну"
-                            };
-
-                            let start_wave_btn = egui::Button::new(
-                                egui::RichText::new(btn_text)
-                                    .font(FontId::proportional(16.0))
-                                    .color(Color32::BLACK)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(255, 204, 0))
-                            .rounding(Rounding::same(24.0))
-                            .min_size(Vec2::new(220.0, 48.0));
-
-                            let clicked_btn = ui.add(start_wave_btn).clicked();
-                            let clicked_disc = disc_resp.clicked();
-
-                            if clicked_btn || clicked_disc {
-                                if !is_wave_active {
-                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayWave);
-                                } else {
-                                    let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
-                                }
-                            }
-                        });
+                                ui.add_space(32.0);
+                            });
                     }
                     Tab::Search => {
                         ui.vertical(|ui| {
@@ -2756,24 +3046,58 @@ impl eframe::App for DesktopApp {
                                         } else {
                                             &info.popular_tracks
                                         };
-                                        if !tracks_to_play.is_empty() {
-                                            let play_pop_btn = egui::Button::new(
-                                                egui::RichText::new("▶  Слушать исполнителя")
-                                                    .font(FontId::proportional(14.0))
-                                                    .color(Color32::BLACK)
-                                                    .strong(),
-                                            )
-                                            .fill(Color32::from_rgb(255, 204, 0))
-                                            .rounding(Rounding::same(16.0))
-                                            .min_size(Vec2::new(190.0, 34.0));
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
 
-                                            if ui.add(play_pop_btn).clicked() {
-                                                let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
-                                                    tracks: tracks_to_play.clone(),
-                                                    start_index: 0,
-                                                });
+                                            if !tracks_to_play.is_empty() {
+                                                let play_pop_btn = egui::Button::new(
+                                                    egui::RichText::new("▶  Слушать исполнителя")
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(Color32::BLACK)
+                                                        .strong(),
+                                                )
+                                                .fill(Color32::from_rgb(255, 204, 0))
+                                                .rounding(Rounding::same(16.0))
+                                                .min_size(Vec2::new(190.0, 34.0));
+
+                                                if ui.add(play_pop_btn).clicked() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                                        tracks: tracks_to_play.clone(),
+                                                        start_index: 0,
+                                                    });
+                                                }
                                             }
-                                        }
+
+                                            if let Some(art_id) = info.artist.as_ref().and_then(|a| a.id_u64()) {
+                                                let is_current_artist_wave = matches!(
+                                                    &self.current_station,
+                                                    WaveStation::Artist { id, .. } if *id == art_id
+                                                ) && self.playback_mode == PlaybackMode::Wave;
+
+                                                let wave_btn = egui::Button::new(
+                                                    egui::RichText::new(if is_current_artist_wave { "📻  В волне артиста" } else { "📻  Волна по артисту" })
+                                                        .font(FontId::proportional(14.0))
+                                                        .color(if is_current_artist_wave { Color32::BLACK } else { Color32::WHITE })
+                                                        .strong(),
+                                                )
+                                                .fill(if is_current_artist_wave {
+                                                    Color32::from_rgb(255, 204, 0)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                                })
+                                                .rounding(Rounding::same(16.0))
+                                                .min_size(Vec2::new(180.0, 34.0));
+
+                                                if ui.add(wave_btn).clicked() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(
+                                                        WaveStation::Artist {
+                                                            id: art_id,
+                                                            name: artist_name.to_string(),
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        });
                                     });
                                 });
 

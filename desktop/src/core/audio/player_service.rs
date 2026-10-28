@@ -5,14 +5,17 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
 use crate::core::api::{
-    Album, ArtistBriefInfo, FeedbackEvent, Playlist, SearchResult, Track, YandexApiClient,
+    Album, ArtistBriefInfo, FeedbackEvent, Playlist, SearchResult, Track, WaveStation,
+    YandexApiClient,
 };
 use crate::core::audio::worker::{AudioCommand, AudioEvent};
 
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
-    /// Включить «Мою Волну»
+    /// Включить «Мою Волну» (персональную)
     PlayWave,
+    /// Включить радиостанцию Моей Волны (жанр, артист, настроение)
+    PlayWaveStation(WaveStation),
     /// Переключить паузу / продолжить
     TogglePlayPause,
     /// Возобновить воспроизведение
@@ -99,6 +102,8 @@ pub enum PlayerEvent {
     },
     /// Изменился контекст / режим воспроизведения (Моя Волна или Коллекция)
     ModeChanged(PlaybackMode),
+    /// Изменилась активная радиостанция Моей Волны (жанр, артист, настроение)
+    StationChanged(WaveStation),
     /// Обновлена текущая позиция трека
     PositionUpdated(Duration),
     /// Изменен уровень громкости
@@ -124,6 +129,7 @@ pub struct PlayerService {
     current_track: Option<Track>,
     current_batch_id: String,
     playback_mode: PlaybackMode,
+    current_station: WaveStation,
     is_playing: bool,
     volume: f32,
     last_track_id: Option<String>,
@@ -158,6 +164,7 @@ impl PlayerService {
             current_track: None,
             current_batch_id: String::new(),
             playback_mode: PlaybackMode::Wave,
+            current_station: WaveStation::MyWave,
             is_playing: false,
             volume: initial_volume.clamp(0.0, 1.0),
             last_track_id: None,
@@ -195,16 +202,21 @@ impl PlayerService {
     async fn handle_command(&mut self, cmd: PlayerCommand) {
         match cmd {
             PlayerCommand::PlayWave => {
-                if self.playback_mode == PlaybackMode::Wave && self.current_track.is_some() {
+                if self.playback_mode == PlaybackMode::Wave
+                    && self.current_station.is_my_wave()
+                    && self.current_track.is_some()
+                {
                     if !self.is_playing {
                         let _ = self.audio_cmd_tx.send(AudioCommand::Resume);
                     }
                     return;
                 }
 
-                // Переключаем режим на Мою Волну (из коллекции или при холодном старте)
+                // Переключаем режим на персональную Мою Волну (из коллекции или другой станции)
+                self.current_station = WaveStation::MyWave;
                 self.playback_mode = PlaybackMode::Wave;
                 let _ = self.event_tx.send(PlayerEvent::ModeChanged(PlaybackMode::Wave));
+                let _ = self.event_tx.send(PlayerEvent::StationChanged(WaveStation::MyWave));
 
                 if let Some(abort) = self.active_download_abort.take() {
                     abort.abort();
@@ -213,6 +225,36 @@ impl PlayerService {
                     abort.abort();
                 }
                 self.queue.clear();
+                self.last_track_id = None;
+
+                self.fetch_wave_batch().await;
+                self.play_next_in_queue().await;
+            }
+            PlayerCommand::PlayWaveStation(station) => {
+                if self.playback_mode == PlaybackMode::Wave
+                    && self.current_station == station
+                    && self.current_track.is_some()
+                {
+                    if !self.is_playing {
+                        let _ = self.audio_cmd_tx.send(AudioCommand::Resume);
+                    }
+                    return;
+                }
+
+                // Переключаем на выбранную радиостанцию (жанр, артист, настроение)
+                self.current_station = station.clone();
+                self.playback_mode = PlaybackMode::Wave;
+                let _ = self.event_tx.send(PlayerEvent::ModeChanged(PlaybackMode::Wave));
+                let _ = self.event_tx.send(PlayerEvent::StationChanged(station));
+
+                if let Some(abort) = self.active_download_abort.take() {
+                    abort.abort();
+                }
+                if let Some(abort) = self.preload_abort.take() {
+                    abort.abort();
+                }
+                self.queue.clear();
+                self.last_track_id = None;
 
                 self.fetch_wave_batch().await;
                 self.play_next_in_queue().await;
@@ -548,11 +590,14 @@ impl PlayerService {
             return;
         };
 
+        let station_id = self.current_station.station_id();
+        let station_title = self.current_station.display_title();
+
         let _ = self.event_tx.send(PlayerEvent::StatusChanged(
-            "Подбор треков «Моей Волны»...".to_string(),
+            format!("Подбор треков «{station_title}»..."),
         ));
 
-        let wave_req = api.get_wave_tracks(self.last_track_id.as_deref());
+        let wave_req = api.get_station_tracks(&station_id, self.last_track_id.as_deref());
         match tokio::time::timeout(Duration::from_secs(5), wave_req).await {
             Ok(Ok(wave)) => {
                 self.current_batch_id = wave.batch_id;
@@ -562,7 +607,7 @@ impl PlayerService {
                     }
                 }
                 let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
-                    "В очереди «Моей Волны»: {} треков",
+                    "В очереди «{station_title}»: {} треков",
                     self.queue.len()
                 )));
             }
@@ -664,6 +709,7 @@ impl PlayerService {
 
             if let Some(api) = self.api_client.clone() {
                 let batch_id = self.current_batch_id.clone();
+                let station_id = self.current_station.station_id();
                 let t_id = track_id.clone();
                 tokio::spawn(async move {
                     let fb = FeedbackEvent::TrackStarted {
@@ -671,7 +717,7 @@ impl PlayerService {
                         track_id: &t_id,
                         batch_id: &batch_id,
                     };
-                    let _ = api.send_feedback(&fb).await;
+                    let _ = api.send_station_feedback(&station_id, &fb).await;
                 });
             }
 
@@ -693,6 +739,7 @@ impl PlayerService {
         let event_tx = self.event_tx.clone();
         let self_cmd_tx = self.self_cmd_tx.clone();
         let batch_id = self.current_batch_id.clone();
+        let station_id = self.current_station.station_id();
         let track_for_bg = track.clone();
 
         let handle = tokio::spawn(async move {
@@ -730,7 +777,7 @@ impl PlayerService {
                                 track_id: &track_id,
                                 batch_id: &batch_id,
                             };
-                            let _ = api.send_feedback(&fb).await;
+                            let _ = api.send_station_feedback(&station_id, &fb).await;
                         }
                         Err(e) => {
                             let _ = event_tx.send(PlayerEvent::Error(format!(
@@ -789,6 +836,7 @@ impl PlayerService {
             if let Some(api) = &self.api_client {
                 let track_id = current.id_string();
                 let batch_id = self.current_batch_id.clone();
+                let station_id = self.current_station.station_id();
                 let played = self.played_seconds;
                 let api_clone = api.clone();
                 tokio::spawn(async move {
@@ -798,7 +846,7 @@ impl PlayerService {
                         batch_id: &batch_id,
                         total_played_seconds: played,
                     };
-                    let _ = api_clone.send_feedback(&fb).await;
+                    let _ = api_clone.send_station_feedback(&station_id, &fb).await;
                 });
             }
         }
@@ -853,6 +901,7 @@ impl PlayerService {
                     if let Some(api) = &self.api_client {
                         let track_id = current.id_string();
                         let batch_id = self.current_batch_id.clone();
+                        let station_id = self.current_station.station_id();
                         let played = self.played_seconds;
                         let api_clone = api.clone();
                         tokio::spawn(async move {
@@ -862,7 +911,7 @@ impl PlayerService {
                                 batch_id: &batch_id,
                                 total_played_seconds: played,
                             };
-                            let _ = api_clone.send_feedback(&fb).await;
+                            let _ = api_clone.send_station_feedback(&station_id, &fb).await;
                         });
                     }
                 }

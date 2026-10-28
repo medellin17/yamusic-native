@@ -20,3 +20,7 @@ thiserror = "2.0"
 
 # Аудио движок (WASAPI на Windows + Pure-Rust Symphonia декодеры)
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac"] }
+
+# Windows SMTC (System Media Transport Controls)
+souvlaki = { version = "0.8.3", default-features = false }
+raw-window-handle = "0.6"
