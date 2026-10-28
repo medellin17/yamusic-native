@@ -32,13 +32,32 @@ pub fn run_desktop_app(
     initial_volume: f32,
     start_in_tray: bool,
 ) -> eframe::Result {
+    let icon_bytes = include_bytes!("../../../hud/assets/icon_48x48.png");
+    let icon_data = if let Ok(img) = image::load_from_memory(icon_bytes) {
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        Some(egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        })
+    } else {
+        None
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1000.0, 640.0])
+        .with_min_inner_size([380.0, 74.0])
+        .with_transparent(true)
+        .with_visible(!start_in_tray)
+        .with_title("YaMusic — Native Rust Client");
+
+    if let Some(icon) = icon_data {
+        viewport = viewport.with_icon(icon);
+    }
+
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 640.0])
-            .with_min_inner_size([380.0, 74.0])
-            .with_transparent(true)
-            .with_visible(!start_in_tray)
-            .with_title("YaMusic — Native Rust Client"),
+        viewport,
         ..Default::default()
     };
     options.multisampling = 0;
@@ -231,6 +250,78 @@ pub struct DesktopApp {
     smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
     #[cfg(target_os = "windows")]
     tray: Option<crate::core::tray::TrayService>,
+    #[cfg(target_os = "windows")]
+    app_hwnd: Option<isize>,
+}
+
+#[cfg(target_os = "windows")]
+mod win_overlay {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x00000080;
+    const WS_EX_APPWINDOW: i32 = 0x00040000;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, index: i32, new_long: i32) -> i32;
+        fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+
+    /// Переводит окно в режим оверлея: AlwaysOnTop + ToolWindow (скрывает из Alt+Tab и таскбара, защищает от минимизации)
+    pub fn apply_hud_overlay_style(hwnd: isize) {
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Возвращает окно в стандартный режим полноценного приложения (с таскбаром и Alt+Tab)
+    pub fn restore_full_window_style(hwnd: isize) {
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
+            ShowWindow(hwnd, SW_SHOW);
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Проверяет, не свернуто ли окно Windows, и если свернуто — мгновенно восстанавливает его поверх окон
+    pub fn ensure_hud_visible_and_topmost(hwnd: isize) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -500,6 +591,8 @@ impl DesktopApp {
             smtc_cover_rx,
             #[cfg(target_os = "windows")]
             tray: None,
+            #[cfg(target_os = "windows")]
+            app_hwnd: None,
         }
     }
 
@@ -625,6 +718,11 @@ impl DesktopApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(380.0, 74.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.app_hwnd {
+            win_overlay::apply_hud_overlay_style(hwnd);
+        }
     }
 
     pub fn switch_to_full(&mut self, ctx: &egui::Context) {
@@ -633,6 +731,11 @@ impl DesktopApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1000.0, 640.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.app_hwnd {
+            win_overlay::restore_full_window_style(hwnd);
+        }
     }
 
     fn ensure_yandex_icon(&mut self, ctx: &egui::Context) {
@@ -1458,6 +1561,7 @@ impl eframe::App for DesktopApp {
                 if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                     let hwnd_ptr = win32.hwnd.get() as *mut std::ffi::c_void;
                     let app_hwnd_isize = win32.hwnd.get() as isize;
+                    self.app_hwnd = Some(app_hwnd_isize);
 
                     if self.smtc.is_none() {
                         match crate::core::smtc::SmtcService::new(hwnd_ptr, self.player_cmd_tx.clone()) {
@@ -5357,6 +5461,11 @@ impl eframe::App for DesktopApp {
 
 impl DesktopApp {
     fn render_hud_mode(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.app_hwnd {
+            win_overlay::ensure_hud_visible_and_topmost(hwnd);
+        }
+
         // 1. Расчет плавной анимации раскрытия капсулы (Debounce 700 мс при уходе мыши)
         let now = Instant::now();
         let target_progress = if self.hud_is_hovered {
