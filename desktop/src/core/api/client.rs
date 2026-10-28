@@ -4,9 +4,10 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
 
 use super::models::{
-    AccountStatus, AlbumWithTracks, ApiResponse, ArtistBriefInfo, ArtistTracksPage,
-    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist, LandingChartResult,
-    LandingPersonalPlaylistsResult, Playlist, SearchResult, StationTracksResult, Track,
+    AccountStatus, Album, AlbumWithTracks, ApiResponse, Artist, ArtistBriefInfo, ArtistTracksPage,
+    DiffTrackItem, DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist, LandingChartResult,
+    LandingPersonalPlaylistsResult, LikedAlbumIdItem, LikedArtistIdItem, Playlist, PlaylistDiffOperation,
+    PlaylistVisibility, SearchResult, StationTracksResult, Track,
 };
 
 pub const DEFAULT_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
@@ -103,6 +104,48 @@ impl YandexApiClient {
     /// Получает список любимых треков пользователя (плейлист 3 "Мне нравится")
     pub async fn get_liked_tracks(&self, uid: u64) -> Result<Vec<Track>, ApiError> {
         self.get_playlist_tracks(uid, 3).await
+    }
+
+    /// Получает список сохраненных (лайкнутых) альбомов пользователя.
+    /// GET /users/{uid}/likes/albums -> POST /albums (пакетная загрузка метаданных)
+    pub async fn get_liked_albums(&self, uid: u64) -> Result<Vec<Album>, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/albums");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<Vec<LikedAlbumIdItem>> = resp.json().await?;
+
+        let items = body.result;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Если элементы уже содержат полные данные альбома
+        let already_full: Vec<Album> = items.iter().filter_map(|it| it.album.clone()).collect();
+        if already_full.len() == items.len() {
+            return Ok(already_full);
+        }
+
+        // Иначе запрашиваем метаданные альбомов пакетами (до 100 за запрос) через POST /albums
+        let album_ids: Vec<String> = items.iter().filter_map(|it| it.get_id()).map(|id| id.to_string()).collect();
+        if album_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut albums = Vec::new();
+        for chunk in album_ids.chunks(100) {
+            let ids_param = chunk.join(",");
+            let post_url = format!("{BASE_URL}/albums");
+            let resp = self
+                .client
+                .post(&post_url)
+                .form(&[("album-ids", ids_param.as_str())])
+                .send()
+                .await?
+                .error_for_status()?;
+            let chunk_res: ApiResponse<Vec<Album>> = resp.json().await?;
+            albums.extend(chunk_res.result);
+        }
+
+        Ok(albums)
     }
 
     /// Получает чарт (Топ-100 треков).
@@ -296,6 +339,22 @@ impl YandexApiClient {
         Ok(())
     }
 
+    /// Ставит лайк альбому (добавляет в сохраненные альбомы)
+    pub async fn like_album(&self, uid: u64, album_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/albums/add-multiple");
+        let params = [("album-ids", album_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Снимает лайк с альбома (удаляет из сохраненных альбомов)
+    pub async fn unlike_album(&self, uid: u64, album_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/albums/remove");
+        let params = [("album-ids", album_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
+    }
+
     /// Выполняет поиск по каталогу Яндекс Музыки (лучший результат, треки, артисты, альбомы, плейлисты)
     /// GET /search?text={query}&type=all&page=0&nocorrect=false
     /// Десериализует через промежуточный `serde_json::Value`, так как эндпоинт `/search` Яндекс Музыки
@@ -322,6 +381,148 @@ impl YandexApiClient {
         let res: SearchResult = serde_json::from_value(result_val)
             .map_err(|e| ApiError::Format(format!("Ошибка разбора результатов поиска: {e}")))?;
         Ok(res)
+    }
+
+    /// Создает новый пользовательский плейлист
+    /// POST /users/{uid}/playlists/create
+    pub async fn create_playlist(
+        &self,
+        uid: u64,
+        title: &str,
+        visibility: PlaylistVisibility,
+    ) -> Result<Playlist, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/playlists/create");
+        let params = [
+            ("title", title),
+            ("visibility", visibility.as_str()),
+        ];
+        let resp = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let body: ApiResponse<Playlist> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Применяет diff-операции к плейлисту пользователя (добавление, удаление треков)
+    /// POST /users/{uid}/playlists/{kind}/change
+    pub async fn change_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        diff: &[PlaylistDiffOperation],
+    ) -> Result<Playlist, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/playlists/{kind}/change");
+        let diff_json = serde_json::to_string(diff)
+            .map_err(|e| ApiError::Format(format!("Ошибка сериализации diff: {e}")))?;
+        let rev_str = revision.to_string();
+        let kind_str = kind.to_string();
+        let params = [
+            ("kind", kind_str.as_str()),
+            ("revision", rev_str.as_str()),
+            ("diff", diff_json.as_str()),
+        ];
+        let resp = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let body: ApiResponse<Playlist> = resp.json().await?;
+        Ok(body.result)
+    }
+
+    /// Добавляет пачку треков в плейлист по указанной позиции
+    pub async fn add_tracks_to_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        at: usize,
+        tracks: Vec<DiffTrackItem>,
+    ) -> Result<Playlist, ApiError> {
+        let diff = vec![PlaylistDiffOperation::Insert { at, tracks }];
+        self.change_playlist(uid, kind, revision, &diff).await
+    }
+
+    /// Добавляет один трек в плейлист по указанной позиции
+    pub async fn add_track_to_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        at: usize,
+        track_id: u64,
+        album_id: Option<u64>,
+    ) -> Result<Playlist, ApiError> {
+        let item = DiffTrackItem {
+            id: track_id,
+            album_id,
+        };
+        self.add_tracks_to_playlist(uid, kind, revision, at, vec![item]).await
+    }
+
+    /// Удаляет пользовательский плейлист
+    /// POST /users/{uid}/playlists/{kind}/delete
+    pub async fn delete_playlist(&self, uid: u64, kind: u64) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/playlists/{kind}/delete");
+        let _ = self.client.post(&url).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Получает список сохраненных (лайкнутых) исполнителей пользователя.
+    /// GET /users/{uid}/likes/artists -> при необходимости POST /artists (пакетная загрузка метаданных)
+    pub async fn get_liked_artists(&self, uid: u64) -> Result<Vec<Artist>, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/artists");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<Vec<LikedArtistIdItem>> = resp.json().await?;
+
+        let items = body.result;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Если элементы уже содержат полные данные артиста
+        let already_full: Vec<Artist> = items.iter().filter_map(|it| it.artist.clone()).collect();
+        if !already_full.is_empty() {
+            return Ok(already_full);
+        }
+
+        // Иначе запрашиваем метаданные артистов пакетами (до 100 за запрос) через POST /artists
+        let artist_ids: Vec<String> = items.iter().filter_map(|it| it.get_id()).map(|id| id.to_string()).collect();
+        if artist_ids.is_empty() {
+            return Ok(already_full);
+        }
+
+        let mut artists = Vec::new();
+        for chunk in artist_ids.chunks(100) {
+            let ids_param = chunk.join(",");
+            let post_url = format!("{BASE_URL}/artists");
+            let resp = self
+                .client
+                .post(&post_url)
+                .form(&[("artist-ids", ids_param.as_str())])
+                .send()
+                .await?
+                .error_for_status()?;
+            let chunk_res: ApiResponse<Vec<Artist>> = resp.json().await?;
+            artists.extend(chunk_res.result);
+        }
+
+        if artists.is_empty() {
+            Ok(already_full)
+        } else {
+            Ok(artists)
+        }
+    }
+
+    /// Ставит лайк исполнителю (добавляет в сохраненные исполнители)
+    pub async fn like_artist(&self, uid: u64, artist_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/artists/add-multiple");
+        let params = [("artist-ids", artist_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Снимает лайк с исполнителя (удаляет из сохраненных исполнителей)
+    pub async fn unlike_artist(&self, uid: u64, artist_id: &str) -> Result<(), ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/artists/remove");
+        let params = [("artist-ids", artist_id)];
+        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        Ok(())
     }
 }
 
@@ -546,6 +747,55 @@ mod tests {
             println!("LIVE PERSONAL PLAYLISTS COUNT: {}", playlists.len());
             for pl in &playlists {
                 println!(" - [{:?}] {} (uid: {:?}, kind: {:?})", pl.kind_type(), pl.data.title, pl.data.uid, pl.data.kind);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_liked_albums() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+            
+            let albums_res = client.get_liked_albums(uid).await;
+            assert!(albums_res.is_ok(), "Get liked albums failed: {:?}", albums_res.err());
+            let albums = albums_res.unwrap();
+            println!("LIVE LIKED ALBUMS COUNT: {}", albums.len());
+            for alb in albums.iter().take(5) {
+                println!(" - [{}] {} ({:?}) - {}", alb.id_string(), alb.title_or_default(), alb.year, alb.artist_names());
+            }
+        }
+    }
+
+    #[test]
+    fn test_playlist_diff_serde() {
+        let diff = vec![
+            PlaylistDiffOperation::Insert {
+                at: 0,
+                tracks: vec![DiffTrackItem::with_album(12345, 67890)],
+            },
+            PlaylistDiffOperation::Delete { from: 1, to: 2 },
+        ];
+        let json = serde_json::to_string(&diff).expect("diff serialize");
+        assert!(json.contains(r#""op":"insert""#));
+        assert!(json.contains(r#""albumId":67890"#));
+        assert!(json.contains(r#""op":"delete""#));
+    }
+
+    #[tokio::test]
+    async fn test_live_liked_artists() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+
+            let artists_res = client.get_liked_artists(uid).await;
+            assert!(artists_res.is_ok(), "Get liked artists failed: {:?}", artists_res.err());
+            let artists = artists_res.unwrap();
+            println!("LIVE LIKED ARTISTS COUNT: {}", artists.len());
+            for art in artists.iter().take(5) {
+                println!(" - [{}] {} (likes: {:?})", art.id_string(), art.name, art.likes_count);
             }
         }
     }

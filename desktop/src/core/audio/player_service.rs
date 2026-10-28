@@ -5,8 +5,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
 use crate::core::api::{
-    Album, ArtistBriefInfo, FeedbackEvent, GeneratedPlaylist, Playlist, SearchResult, Track,
-    WaveStation, YandexApiClient,
+    Album, Artist, ArtistBriefInfo, FeedbackEvent, GeneratedPlaylist, Playlist, PlaylistVisibility,
+    SearchResult, Track, WaveStation, YandexApiClient,
 };
 use crate::core::audio::worker::{AudioCommand, AudioEvent};
 
@@ -34,6 +34,8 @@ pub enum PlayerCommand {
     LoadLikedTracks,
     /// Загрузить список пользовательских плейлистов профиля
     LoadUserPlaylists,
+    /// Загрузить список сохраненных (лайкнутых) альбомов пользователя
+    LoadLikedAlbums,
     /// Загрузить треки конкретного плейлиста по kind
     LoadPlaylistDetails { kind: u64 },
     /// Загрузить метаданные и треки альбома по album_id
@@ -78,6 +80,22 @@ pub enum PlayerCommand {
     ClearHistory,
     /// Запросить актуальное состояние очереди и истории
     GetQueueState,
+    /// Создать новый пользовательский плейлист
+    CreatePlaylist { title: String },
+    /// Добавить трек в плейлист по kind
+    AddTrackToPlaylist {
+        kind: u64,
+        track_id: u64,
+        album_id: Option<u64>,
+    },
+    /// Загрузить список сохраненных (лайкнутых) исполнителей пользователя
+    LoadLikedArtists,
+    /// Переключить режим случайного воспроизведения (Shuffle)
+    ToggleShuffle,
+    /// Переключить режим повтора по кругу (Off -> All -> One -> Off)
+    CycleRepeatMode,
+    /// Установить конкретный режим повтора
+    SetRepeatMode(RepeatMode),
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -87,6 +105,40 @@ pub enum PlayerCommand {
     /// Внутренняя команда: синхронизация загруженных любимых треков в кэш сервиса
     #[doc(hidden)]
     InternalLikedLoaded(Vec<Track>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Off => "🔁",
+            Self::All => "🔁",
+            Self::One => "🔂",
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Off => "Повтор выключен",
+            Self::All => "Повторять весь плейлист",
+            Self::One => "Повторять этот трек",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +158,17 @@ pub enum PlayerEvent {
     LikedTracksLoaded(Vec<Track>),
     /// Список плейлистов пользователя загружен
     UserPlaylistsLoaded(Vec<Playlist>),
+    /// Список сохраненных альбомов пользователя загружен
+    LikedAlbumsLoaded(Vec<Album>),
+    /// Список сохраненных исполнителей пользователя загружен
+    LikedArtistsLoaded(Vec<Artist>),
+    /// Новый плейлист успешно создан
+    PlaylistCreated(Playlist),
+    /// Трек успешно добавлен в пользовательский плейлист
+    TrackAddedToPlaylist {
+        kind: u64,
+        track_id: u64,
+    },
     /// Детали и треки конкретного плейлиста загружены
     PlaylistDetailsLoaded {
         playlist: Playlist,
@@ -143,6 +206,10 @@ pub enum PlayerEvent {
     ModeChanged(PlaybackMode),
     /// Изменилась активная радиостанция Моей Волны (жанр, артист, настроение)
     StationChanged(WaveStation),
+    /// Изменился режим Shuffle
+    ShuffleChanged(bool),
+    /// Изменился режим Repeat
+    RepeatModeChanged(RepeatMode),
     /// Обновлена текущая позиция трека
     PositionUpdated(Duration),
     /// Изменен уровень громкости
@@ -156,6 +223,20 @@ pub enum PlayerEvent {
     },
     /// Ошибка при воспроизведении или загрузке
     Error(String),
+}
+
+/// Случайно перемешивает срез треков по алгоритму Фишера-Йетса
+fn shuffle_tracks(tracks: &mut [Track]) {
+    use std::time::SystemTime;
+    let mut rng = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(123456789);
+    for i in (1..tracks.len()).rev() {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = (rng % (i as u64 + 1)) as usize;
+        tracks.swap(i, j);
+    }
 }
 
 /// Сервис воспроизведения музыки: оркестрирует очередь «Моей Волны»,
@@ -183,6 +264,10 @@ pub struct PlayerService {
     played_seconds: f64,
     cached_liked_tracks: Option<Vec<Track>>,
     liked_track_ids: HashSet<String>,
+    is_shuffle: bool,
+    repeat_mode: RepeatMode,
+    current_playlist_tracks: Vec<Track>,
+    unshuffled_queue: VecDeque<Track>,
 }
 
 impl PlayerService {
@@ -218,6 +303,10 @@ impl PlayerService {
             played_seconds: 0.0,
             cached_liked_tracks: None,
             liked_track_ids: HashSet::new(),
+            is_shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            current_playlist_tracks: Vec::new(),
+            unshuffled_queue: VecDeque::new(),
         };
 
         tokio::spawn(async move {
@@ -409,6 +498,35 @@ impl PlayerService {
                                 Err(e) => {
                                     let _ = event_tx.send(PlayerEvent::Error(format!(
                                         "Ошибка загрузки плейлистов: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::LoadLikedAlbums => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(
+                            "Загрузка сохраненных альбомов...".to_string(),
+                        ));
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            match api_clone.get_liked_albums(uid).await {
+                                Ok(albums) => {
+                                    let count = albums.len();
+                                    let _ = event_tx.send(PlayerEvent::LikedAlbumsLoaded(albums));
+                                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                        "Загружено {} сохраненных альбомов",
+                                        count
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(PlayerEvent::Error(format!(
+                                        "Ошибка загрузки альбомов: {e}"
                                     )));
                                 }
                             }
@@ -636,9 +754,16 @@ impl PlayerService {
                     if let Some(abort) = self.preload_abort.take() {
                         abort.abort();
                     }
+                    self.current_playlist_tracks = tracks.clone();
                     self.queue.clear();
                     for track in tracks.iter().skip(start_index + 1) {
                         self.queue.push_back(track.clone());
+                    }
+                    self.unshuffled_queue = self.queue.clone();
+                    if self.is_shuffle {
+                        let mut q_vec: Vec<Track> = self.queue.drain(..).collect();
+                        shuffle_tracks(&mut q_vec);
+                        self.queue = q_vec.into();
                     }
                     let track = tracks[start_index].clone();
                     self.play_track_directly(track).await;
@@ -763,6 +888,119 @@ impl PlayerService {
                 // Если в очереди есть следующий трек и он ещё не в кэше — предзагружаем его
                 self.trigger_preload_next();
             }
+            PlayerCommand::CreatePlaylist { title } => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Создание плейлиста «{title}»...")));
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            match api_clone.create_playlist(uid, &title, PlaylistVisibility::Public).await {
+                                Ok(playlist) => {
+                                    let _ = event_tx.send(PlayerEvent::PlaylistCreated(playlist));
+                                    let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Плейлист «{title}» создан!")));
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка создания плейлиста: {e}")));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::AddTrackToPlaylist { kind, track_id, album_id } => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            match api_clone.get_playlist_by_kind(uid, kind).await {
+                                Ok(pl) => {
+                                    let rev = pl.revision.unwrap_or(0);
+                                    let at = pl.track_count as usize;
+                                    match api_clone.add_track_to_playlist(uid, kind, rev, at, track_id, album_id).await {
+                                        Ok(updated_pl) => {
+                                            let title = updated_pl.title.clone();
+                                            let _ = event_tx.send(PlayerEvent::TrackAddedToPlaylist { kind, track_id });
+                                            let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                                            let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Трек добавлен в «{title}»")));
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка добавления трека в плейлист: {e}")));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(PlayerEvent::Error(format!("Не удалось получить плейлист: {e}")));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::LoadLikedArtists => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged("Загрузка ваших любимых исполнителей...".to_string()));
+                        match api_clone.get_account_status().await {
+                            Ok(status) => {
+                                let uid = status.account.uid;
+                                match api_clone.get_liked_artists(uid).await {
+                                    Ok(artists) => {
+                                        let count = artists.len();
+                                        let _ = event_tx.send(PlayerEvent::LikedArtistsLoaded(artists));
+                                        let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Загружено {count} исполнителей")));
+                                    }
+                                    Err(e) => {
+                                        let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка загрузки исполнителей: {e}")));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка профиля: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::ToggleShuffle => {
+                self.is_shuffle = !self.is_shuffle;
+                if self.is_shuffle {
+                    self.unshuffled_queue = self.queue.clone();
+                    let mut queue_vec: Vec<Track> = self.queue.drain(..).collect();
+                    shuffle_tracks(&mut queue_vec);
+                    self.queue = queue_vec.into();
+                } else if !self.unshuffled_queue.is_empty() {
+                    let current_ids: HashSet<String> = self.queue.iter().map(|t| t.id_string()).collect();
+                    let mut restored = VecDeque::new();
+                    for t in self.unshuffled_queue.drain(..) {
+                        if current_ids.contains(&t.id_string()) {
+                            restored.push_back(t);
+                        }
+                    }
+                    self.queue = restored;
+                }
+                self.broadcast_queue_state();
+                let _ = self.event_tx.send(PlayerEvent::ShuffleChanged(self.is_shuffle));
+                let status = if self.is_shuffle { "Случайный порядок включен" } else { "Случайный порядок выключен" };
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(status.to_string()));
+            }
+            PlayerCommand::CycleRepeatMode => {
+                self.repeat_mode = self.repeat_mode.next();
+                let _ = self.event_tx.send(PlayerEvent::RepeatModeChanged(self.repeat_mode));
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(self.repeat_mode.title().to_string()));
+            }
+            PlayerCommand::SetRepeatMode(mode) => {
+                self.repeat_mode = mode;
+                let _ = self.event_tx.send(PlayerEvent::RepeatModeChanged(self.repeat_mode));
+            }
             PlayerCommand::InternalLikedLoaded(tracks) => {
                 self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
                 self.cached_liked_tracks = Some(tracks);
@@ -845,6 +1083,13 @@ impl PlayerService {
         if self.queue.is_empty() {
             if self.playback_mode == PlaybackMode::Wave {
                 self.fetch_wave_batch().await;
+            } else if self.repeat_mode == RepeatMode::All && !self.current_playlist_tracks.is_empty() {
+                let mut tracks = self.current_playlist_tracks.clone();
+                if self.is_shuffle {
+                    shuffle_tracks(&mut tracks);
+                }
+                self.queue = tracks.into();
+                self.broadcast_queue_state();
             } else {
                 self.is_playing = false;
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
@@ -1137,6 +1382,13 @@ impl PlayerService {
                     }
                 }
 
+                if self.repeat_mode == RepeatMode::One {
+                    if let Some(current) = self.current_track.clone() {
+                        self.play_track_directly(current).await;
+                        return;
+                    }
+                }
+
                 self.play_next_in_queue().await;
             }
             AudioEvent::PositionUpdated(pos) => {
@@ -1250,6 +1502,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_repeat_mode_cycling() {
+        let mode = RepeatMode::Off;
+        assert_eq!(mode.next(), RepeatMode::All);
+        assert_eq!(mode.next().next(), RepeatMode::One);
+        assert_eq!(mode.next().next().next(), RepeatMode::Off);
+        assert_eq!(RepeatMode::Off.icon(), "🔁");
+        assert_eq!(RepeatMode::All.icon(), "🔁");
+        assert_eq!(RepeatMode::One.icon(), "🔂");
+    }
+
+    #[test]
+    fn test_shuffle_tracks_permutation() {
+        let mut tracks = Vec::new();
+        for i in 0..20 {
+            tracks.push(Track {
+                id: serde_json::Value::from(i),
+                title: format!("Трек {i}"),
+                duration_ms: 180000,
+                artists: Vec::new(),
+                albums: Vec::new(),
+                cover_uri: None,
+                chart: None,
+            });
+        }
+        let original_ids: Vec<String> = tracks.iter().map(|t| t.id_string()).collect();
+        shuffle_tracks(&mut tracks);
+        assert_eq!(tracks.len(), 20);
+        let shuffled_ids: Vec<String> = tracks.iter().map(|t| t.id_string()).collect();
+        // Все 20 треков должны остаться, но порядок должен измениться
+        assert_eq!(shuffled_ids.iter().collect::<std::collections::HashSet<_>>().len(), 20);
+        assert_ne!(original_ids, shuffled_ids);
     }
 }
 

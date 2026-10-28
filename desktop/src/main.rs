@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 pub mod core;
 pub mod ui;
 
@@ -9,10 +11,19 @@ use core::api::YandexApiClient;
 use core::audio::{AudioWorker, PlayerCommand, PlayerEvent, PlayerService};
 use core::auth;
 
+#[cfg(target_os = "windows")]
+fn attach_console() {
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        AttachConsole(u32::MAX);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== YaMusic Desktop: Native Rust Client ===");
-
     #[cfg(target_os = "windows")]
     {
         #[link(name = "shell32")]
@@ -27,17 +38,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--auth-url" {
+        #[cfg(target_os = "windows")]
+        attach_console();
         println!("URL для получения токена в браузере:");
         println!("{}", auth::get_oauth_authorize_url());
         return Ok(());
     }
     if args.len() > 2 && args[1] == "--set-token" {
+        #[cfg(target_os = "windows")]
+        attach_console();
         let token = &args[2];
         auth::save_token(token)?;
         println!("[OK] Токен успешно сохранен в: {}", auth::get_token_file_path().display());
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--wave-smoke" {
+        #[cfg(target_os = "windows")]
+        attach_console();
         run_wave_smoke().await;
         return Ok(());
     }
@@ -57,32 +74,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = auth::get_best_token();
     let api_client = token.as_ref().map(|t| YandexApiClient::new(t.clone()));
 
-    if let Some(client) = &api_client {
-        let mut status_res = client.get_account_status().await;
-        // Если при старте возникла кратковременная сетевая задержка коннекта — даем 1 ретрай через 600мс
-        if status_res.is_err() {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            status_res = client.get_account_status().await;
-        }
-
-        match status_res {
-            Ok(status) => {
-                println!(
-                    "[OK] Пользователь: {} (Плюс: {})",
-                    status.account.display_name.as_deref().unwrap_or("Пользователь"),
-                    status.plus.as_ref().map(|p| p.has_plus).unwrap_or(false)
-                );
+    if let Some(client) = api_client.clone() {
+        tokio::spawn(async move {
+            let mut status_res = client.get_account_status().await;
+            // Если при старте возникла сетевая задержка — ретрай через 600мс
+            if status_res.is_err() {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                status_res = client.get_account_status().await;
             }
-            Err(e) => {
-                if e.is_auth_error() {
-                    println!("[WARN] OAuth токен недействителен (401 Unauthorized).");
-                    println!("       Для обновления используйте: yamusic-desktop --auth-url");
-                } else {
-                    println!("[WARN] Сеть временно недоступна при старте ({e}).");
-                    println!("       Приложение продолжит запуск и повторит синхронизацию в фоне.");
+
+            match status_res {
+                Ok(status) => {
+                    println!(
+                        "[OK] Пользователь: {} (Плюс: {})",
+                        status.account.display_name.as_deref().unwrap_or("Пользователь"),
+                        status.plus.as_ref().map(|p| p.has_plus).unwrap_or(false)
+                    );
+                }
+                Err(e) => {
+                    if e.is_auth_error() {
+                        println!("[WARN] OAuth токен недействителен (401 Unauthorized).");
+                        println!("       Для обновления используйте: yamusic-desktop --auth-url");
+                    }
                 }
             }
-        }
+        });
     } else {
         println!("[WARN] OAuth токен не найден.");
         println!("       Используйте yamusic-desktop --auth-url и --set-token <token>");
@@ -94,6 +110,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // CLI Smoke тест воспроизведения
     if args.len() > 1 && args[1] == "--play-smoke" {
+        #[cfg(target_os = "windows")]
+        attach_console();
         run_play_smoke(player_cmd_tx, player_event_rx).await;
         return Ok(());
     }

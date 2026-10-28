@@ -6,16 +6,24 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, T
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::core::api::{
-    Album, ArtistBriefInfo, ChartProgress, GeneratedPlaylist, Playlist, SearchResult, Track,
-    WaveStation,
+    Album, Artist, ArtistBriefInfo, ChartProgress, GeneratedPlaylist, Playlist, SearchResult,
+    Track, WaveStation,
 };
-use crate::core::audio::{PlaybackMode, PlayerCommand, PlayerEvent};
+use crate::core::audio::{PlaybackMode, PlayerCommand, PlayerEvent, RepeatMode};
 use image_cache::ImageCache;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum WindowMode {
     Full,
     Hud,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AutoScrollState {
+    pub anchor_pos: Pos2,
+    pub start_time: Instant,
+    pub did_drag: bool,
+    pub target_scroll_id: Option<egui::Id>,
 }
 
 pub fn run_desktop_app(
@@ -54,6 +62,8 @@ pub fn run_desktop_app(
 pub enum CollectionSubTab {
     Liked,
     Playlists,
+    Albums,
+    Artists,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -120,6 +130,8 @@ pub struct DesktopApp {
     position: Duration,
     duration: Duration,
     volume: f32,
+    is_shuffle: bool,
+    repeat_mode: RepeatMode,
 
     // Интерактивная перемотка
     is_seeking: bool,
@@ -138,6 +150,20 @@ pub struct DesktopApp {
     playlists_loaded: bool,
     selected_playlist: Option<(Playlist, Vec<Track>)>,
     is_loading_playlist_details: bool,
+    create_playlist_dialog_open: bool,
+    request_create_playlist_focus: bool,
+    new_playlist_title: String,
+    pending_add_to_playlist_track: Option<Track>,
+
+    // Сохраненные исполнители
+    liked_artists: Vec<Artist>,
+    is_loading_artists: bool,
+    artists_loaded: bool,
+
+    // Сохраненные альбомы
+    liked_albums: Vec<Album>,
+    is_loading_albums: bool,
+    albums_loaded: bool,
 
     // Чарты и умные подборки дня
     chart_subtab: ChartSubTab,
@@ -151,6 +177,7 @@ pub struct DesktopApp {
     selected_personal_playlist: Option<(GeneratedPlaylist, Vec<Track>)>,
     is_loading_personal_tracks: bool,
     personal_scroll_offset: f32,
+    pending_carousel_scroll: Option<f32>,
 
     // Очередь воспроизведения и история
     queue_tracks: Vec<Track>,
@@ -192,6 +219,11 @@ pub struct DesktopApp {
     // Активный раздел
     active_tab: Tab,
     status_text: String,
+
+    // Режим autoscroll при клике колесиком мыши (MMB)
+    autoscroll: Option<AutoScrollState>,
+    content_scroll_id: Option<egui::Id>,
+    queue_scroll_id: Option<egui::Id>,
 
     #[cfg(target_os = "windows")]
     smtc: Option<crate::core::smtc::SmtcService>,
@@ -395,6 +427,8 @@ impl DesktopApp {
             position: Duration::ZERO,
             duration: Duration::from_secs(180),
             volume: initial_volume.clamp(0.0, 1.0),
+            is_shuffle: false,
+            repeat_mode: RepeatMode::Off,
             is_seeking: false,
             seek_target_sec: 0.0,
             liked_tracks: Vec::new(),
@@ -407,6 +441,16 @@ impl DesktopApp {
             playlists_loaded: false,
             selected_playlist: None,
             is_loading_playlist_details: false,
+            create_playlist_dialog_open: false,
+            request_create_playlist_focus: false,
+            new_playlist_title: String::new(),
+            pending_add_to_playlist_track: None,
+            liked_artists: Vec::new(),
+            is_loading_artists: false,
+            artists_loaded: false,
+            liked_albums: Vec::new(),
+            is_loading_albums: false,
+            albums_loaded: false,
             chart_subtab: ChartSubTab::Chart,
             chart_region: "russia".to_string(),
             chart_playlist: None,
@@ -418,6 +462,7 @@ impl DesktopApp {
             selected_personal_playlist: None,
             is_loading_personal_tracks: false,
             personal_scroll_offset: 0.0,
+            pending_carousel_scroll: None,
             queue_tracks: Vec::new(),
             history_tracks: Vec::new(),
             is_queue_open: false,
@@ -445,6 +490,9 @@ impl DesktopApp {
             yandex_icon_texture: None,
             active_tab: Tab::MyWave,
             status_text: "Синхронизация библиотеки...".to_string(),
+            autoscroll: None,
+            content_scroll_id: None,
+            queue_scroll_id: None,
 
             #[cfg(target_os = "windows")]
             smtc: None,
@@ -1010,8 +1058,9 @@ impl DesktopApp {
 
             // Контекстное меню ПКМ по строке трека: воспроизвести следующим, добавить в очередь, перейти к альбому
             let ctx_track = track.clone();
+            let user_pls: Vec<(u64, String)> = self.user_playlists.iter().map(|p| (p.kind_id(), p.title.clone())).collect();
             resp.response.context_menu(|ui| {
-                ui.set_min_width(175.0);
+                ui.set_min_width(185.0);
                 if ui.button("▶  Играть следующим").clicked() {
                     let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueNext(ctx_track.clone()));
                     ui.close_menu();
@@ -1020,6 +1069,33 @@ impl DesktopApp {
                     let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueLast(ctx_track.clone()));
                     ui.close_menu();
                 }
+
+                ui.menu_button("📁  Добавить в плейлист ▶", |ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button("✨  Создать новый плейлист...").clicked() {
+                        self.pending_add_to_playlist_track = Some(ctx_track.clone());
+                        self.create_playlist_dialog_open = true;
+                        self.request_create_playlist_focus = true;
+                        ui.close_menu();
+                    }
+                    if !user_pls.is_empty() {
+                        ui.separator();
+                        for (kind, title) in &user_pls {
+                            if ui.button(format!("🎵  {title}")).clicked() {
+                                if let Some(track_id) = ctx_track.id_u64() {
+                                    let album_id = ctx_track.albums.first().and_then(|a| a.id_u64());
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::AddTrackToPlaylist {
+                                        kind: *kind,
+                                        track_id,
+                                        album_id,
+                                    });
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+
                 ui.separator();
                 let like_label = if is_liked { "💔  Удалить из «Мне нравится»" } else { "❤️  Добавить в «Мне нравится»" };
                 if ui.button(like_label).clicked() {
@@ -1296,8 +1372,9 @@ impl DesktopApp {
 
             // Контекстное меню ПКМ по строке трека чарта
             let ctx_track = track.clone();
+            let user_pls: Vec<(u64, String)> = self.user_playlists.iter().map(|p| (p.kind_id(), p.title.clone())).collect();
             resp.response.context_menu(|ui| {
-                ui.set_min_width(175.0);
+                ui.set_min_width(185.0);
                 if ui.button("▶  Играть следующим").clicked() {
                     let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueNext(ctx_track.clone()));
                     ui.close_menu();
@@ -1306,6 +1383,33 @@ impl DesktopApp {
                     let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueLast(ctx_track.clone()));
                     ui.close_menu();
                 }
+
+                ui.menu_button("📁  Добавить в плейлист ▶", |ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button("✨  Создать новый плейлист...").clicked() {
+                        self.pending_add_to_playlist_track = Some(ctx_track.clone());
+                        self.create_playlist_dialog_open = true;
+                        self.request_create_playlist_focus = true;
+                        ui.close_menu();
+                    }
+                    if !user_pls.is_empty() {
+                        ui.separator();
+                        for (kind, title) in &user_pls {
+                            if ui.button(format!("🎵  {title}")).clicked() {
+                                if let Some(track_id) = ctx_track.id_u64() {
+                                    let album_id = ctx_track.albums.first().and_then(|a| a.id_u64());
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::AddTrackToPlaylist {
+                                        kind: *kind,
+                                        track_id,
+                                        album_id,
+                                    });
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+
                 ui.separator();
                 let like_label = if is_liked { "💔  Удалить из «Мне нравится»" } else { "❤️  Добавить в «Мне нравится»" };
                 if ui.button(like_label).clicked() {
@@ -1498,6 +1602,11 @@ impl eframe::App for DesktopApp {
                     self.is_loading_playlists = false;
                     self.playlists_loaded = true;
                 }
+                PlayerEvent::LikedAlbumsLoaded(albums) => {
+                    self.liked_albums = albums;
+                    self.is_loading_albums = false;
+                    self.albums_loaded = true;
+                }
                 PlayerEvent::PlaylistDetailsLoaded { playlist, tracks } => {
                     self.selected_playlist = Some((playlist, tracks));
                     self.is_loading_playlist_details = false;
@@ -1532,6 +1641,33 @@ impl eframe::App for DesktopApp {
                     self.queue_tracks = queue;
                     self.history_tracks = history;
                 }
+                PlayerEvent::PlaylistCreated(playlist) => {
+                    self.status_text = format!("Плейлист «{}» создан", playlist.title);
+                    if let Some(track) = self.pending_add_to_playlist_track.take() {
+                        if let Some(track_id) = track.id_u64() {
+                            let album_id = track.albums.first().and_then(|a| a.id_u64());
+                            let _ = self.player_cmd_tx.send(PlayerCommand::AddTrackToPlaylist {
+                                kind: playlist.kind_id(),
+                                track_id,
+                                album_id,
+                            });
+                        }
+                    }
+                }
+                PlayerEvent::TrackAddedToPlaylist { .. } => {
+                    self.status_text = "Трек добавлен в плейлист".to_string();
+                }
+                PlayerEvent::LikedArtistsLoaded(artists) => {
+                    self.liked_artists = artists;
+                    self.is_loading_artists = false;
+                    self.artists_loaded = true;
+                }
+                PlayerEvent::ShuffleChanged(is_shuffle) => {
+                    self.is_shuffle = is_shuffle;
+                }
+                PlayerEvent::RepeatModeChanged(repeat_mode) => {
+                    self.repeat_mode = repeat_mode;
+                }
                 PlayerEvent::StatusChanged(status) => {
                     self.status_text = status;
                 }
@@ -1542,6 +1678,10 @@ impl eframe::App for DesktopApp {
                     self.is_loading_chart = false;
                     self.is_loading_personal = false;
                     self.is_loading_personal_tracks = false;
+                    self.is_loading_artists = false;
+                    self.is_loading_albums = false;
+                    self.is_loading_playlists = false;
+                    self.is_loading_collection = false;
                 }
             }
         }
@@ -1891,146 +2031,230 @@ impl eframe::App for DesktopApp {
             .exact_height(86.0)
             .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::from_rgb(22, 23, 29)))
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(16.0);
+                let full_rect = ui.max_rect();
+                let total_w = full_rect.width();
 
-                    let mut open_player_album = None;
-                    let mut open_player_artist = None;
+                let mut open_player_album = None;
+                let mut open_player_artist = None;
 
-                    let cur_album_id = self.current_track.as_ref().and_then(|t| t.albums.first()).and_then(|a| a.id_u64());
+                let cur_album_id = self.current_track.as_ref().and_then(|t| t.albums.first()).and_then(|a| a.id_u64());
 
-                    // Обложка текущего трека (реальная с avatars.yandex.net или стильный placeholder)
-                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(54.0, 54.0));
-                    let mut rendered_cover = false;
-                    if let Some(cover_url) = &self.current_cover_url {
-                        if let Some(tex) = self.image_cache.get_or_load(cover_url) {
-                            ui.painter().image(
-                                tex.id(),
-                                cover_rect,
-                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            rendered_cover = true;
+                // 1. Правая зона (кнопки HUD, Трей, Очередь, громкость): ~285px строго у правого края
+                let right_w = 285.0_f32.min(total_w * 0.35);
+                let right_rect = Rect::from_min_max(
+                    egui::pos2(full_rect.max.x - right_w - 14.0, full_rect.min.y),
+                    egui::pos2(full_rect.max.x - 14.0, full_rect.max.y),
+                );
+
+                // 2. Левая зона (обложка, название, артист, лайк): ~240px строго у левого края
+                let left_max_w = 250.0_f32.min((total_w - right_w - 120.0).max(140.0));
+                let left_rect = Rect::from_min_max(
+                    egui::pos2(full_rect.min.x + 14.0, full_rect.min.y),
+                    egui::pos2(full_rect.min.x + 14.0 + left_max_w, full_rect.max.y),
+                );
+
+                // 3. Центральная зона: пространство между левым и правым блоком, никогда не налезает на них
+                let center_avail_left = left_rect.max.x + 8.0;
+                let center_avail_right = right_rect.min.x - 8.0;
+                let center_avail_w = (center_avail_right - center_avail_left).max(140.0);
+
+                let desired_center_w = 380.0_f32.min(center_avail_w);
+                let center_x = (full_rect.center().x - desired_center_w / 2.0)
+                    .clamp(center_avail_left, (center_avail_right - desired_center_w).max(center_avail_left));
+
+                let center_rect = Rect::from_min_max(
+                    egui::pos2(center_x, full_rect.min.y),
+                    egui::pos2(center_x + desired_center_w, full_rect.max.y),
+                );
+
+                // --- РЕНДЕР ЛЕВОЙ ЗОНЫ ---
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        // Обложка текущего трека (48x48)
+                        let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(48.0, 48.0));
+                        let mut rendered_cover = false;
+                        if let Some(cover_url) = &self.current_cover_url {
+                            if let Some(tex) = self.image_cache.get_or_load(cover_url) {
+                                ui.painter().image(
+                                    tex.id(),
+                                    cover_rect,
+                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                rendered_cover = true;
+                            }
                         }
-                    }
-                    if !rendered_cover {
-                        ui.painter().rect_filled(cover_rect, Rounding::same(8.0), Color32::from_rgb(38, 41, 52));
-                        ui.painter().text(
-                            cover_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "🎵",
-                            FontId::proportional(22.0),
-                            Color32::from_rgb(255, 204, 0),
-                        );
-                    }
-                    let (_, cover_resp) = ui.allocate_exact_size(Vec2::new(54.0, 54.0), egui::Sense::click());
-                    if cur_album_id.is_some() && cover_resp.on_hover_text("Открыть альбом").clicked() {
-                        open_player_album = cur_album_id;
-                    }
-
-                    ui.add_space(12.0);
-
-                    // Метаданные текущего трека + кнопка лайка (❤️)
-                    ui.vertical(|ui| {
-                        ui.set_width(275.0);
-                        ui.horizontal(|ui| {
-                            let title_btn = egui::Button::new(
-                                egui::RichText::new(&self.current_title)
-                                    .font(FontId::proportional(14.5))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .frame(false)
-                            .truncate();
-
-                            let title_resp = ui.add(title_btn);
-                            if cur_album_id.is_some() && title_resp.on_hover_text("Перейти к альбому").clicked() {
-                                open_player_album = cur_album_id;
-                            }
-
-                            if let Some(track) = &self.current_track {
-                                let is_liked = self.liked_track_ids.contains(&track.id_string());
-                                let (h_clicked, _) = Self::render_like_button(ui, is_liked, 15.0);
-                                if h_clicked {
-                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(track.clone()));
-                                }
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            let (clicked_art_id, _, _) = Self::render_artist_links(
-                                ui,
-                                self.current_track.as_ref(),
-                                &self.current_artist,
-                                Vec2::new(205.0, 20.0),
-                                12.0,
-                                false,
+                        if !rendered_cover {
+                            ui.painter().rect_filled(cover_rect, Rounding::same(8.0), Color32::from_rgb(38, 41, 52));
+                            ui.painter().text(
+                                cover_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "🎵",
+                                FontId::proportional(20.0),
+                                Color32::from_rgb(255, 204, 0),
                             );
-                            if clicked_art_id.is_some() {
-                                open_player_artist = clicked_art_id;
-                            }
-                            let mode_badge = match self.playback_mode {
-                                PlaybackMode::Wave => {
-                                    let badge_text = if self.current_station.is_my_wave() {
-                                        "• 🌊 Волна".to_string()
-                                    } else {
-                                        format!("• {} {}", self.current_station.icon(), self.current_station.display_title())
-                                    };
-                                    egui::RichText::new(badge_text)
-                                        .font(FontId::proportional(11.0))
-                                        .color(Color32::from_rgb(255, 204, 0))
+                        }
+                        let (_, cover_resp) = ui.allocate_exact_size(Vec2::new(48.0, 48.0), egui::Sense::click());
+                        if cur_album_id.is_some() && cover_resp.on_hover_text("Открыть альбом").clicked() {
+                            open_player_album = cur_album_id;
+                        }
+
+                        ui.add_space(8.0);
+
+                        let info_w = (left_rect.width() - 56.0).max(60.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(info_w);
+                            ui.horizontal(|ui| {
+                                let title_btn = egui::Button::new(
+                                    egui::RichText::new(&self.current_title)
+                                        .font(FontId::proportional(14.0))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .frame(false)
+                                .truncate();
+
+                                let title_resp = ui.add(title_btn);
+                                if cur_album_id.is_some() && title_resp.on_hover_text("Перейти к альбому").clicked() {
+                                    open_player_album = cur_album_id;
                                 }
-                                PlaybackMode::Collection => {
-                                    egui::RichText::new("• 🎵 Коллекция")
-                                        .font(FontId::proportional(11.0))
-                                        .color(Color32::from_rgb(130, 180, 255))
+
+                                if let Some(track) = &self.current_track {
+                                    let is_liked = self.liked_track_ids.contains(&track.id_string());
+                                    let (h_clicked, _) = Self::render_like_button(ui, is_liked, 14.0);
+                                    if h_clicked {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(track.clone()));
+                                    }
                                 }
-                            };
-                            ui.label(mode_badge);
+                            });
+
+                            ui.horizontal(|ui| {
+                                let (clicked_art_id, _, _) = Self::render_artist_links(
+                                    ui,
+                                    self.current_track.as_ref(),
+                                    &self.current_artist,
+                                    Vec2::new((info_w - 40.0).max(50.0), 18.0),
+                                    11.5,
+                                    false,
+                                );
+                                if clicked_art_id.is_some() {
+                                    open_player_artist = clicked_art_id;
+                                }
+                                let mode_badge = match self.playback_mode {
+                                    PlaybackMode::Wave => {
+                                        let badge_text = if self.current_station.is_my_wave() {
+                                            "• 🌊 Волна".to_string()
+                                        } else {
+                                            format!("• {} {}", self.current_station.icon(), self.current_station.display_title())
+                                        };
+                                        egui::RichText::new(badge_text)
+                                            .font(FontId::proportional(10.5))
+                                            .color(Color32::from_rgb(255, 204, 0))
+                                    }
+                                    PlaybackMode::Collection => {
+                                        egui::RichText::new("• 🎵 Коллекция")
+                                            .font(FontId::proportional(10.5))
+                                            .color(Color32::from_rgb(130, 180, 255))
+                                    }
+                                };
+                                ui.label(mode_badge);
+                            });
                         });
                     });
+                });
 
-                    // Центр: кнопки управления и интерактивный таймлайн с перемоткой
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                // --- РЕНДЕР ЦЕНТРАЛЬНОЙ ЗОНЫ ---
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(8.0);
+                        // Верх: кнопки управления
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
 
-                            // Предыдущий трек
-                            let prev = egui::Button::new("⏮").min_size(Vec2::new(32.0, 32.0));
-                            if ui.add(prev).clicked() {
+                            // 1. Shuffle Button 🔀
+                            let shuffle_color = if self.is_shuffle {
+                                Color32::from_rgb(255, 204, 0)
+                            } else {
+                                Color32::from_rgb(140, 145, 160)
+                            };
+                            let shuffle_bg = if self.is_shuffle {
+                                Color32::from_rgba_unmultiplied(255, 204, 0, 30)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let shuffle_btn = egui::Button::new(
+                                egui::RichText::new("🔀")
+                                    .font(FontId::proportional(14.0))
+                                    .color(shuffle_color),
+                            )
+                            .fill(shuffle_bg)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(28.0, 28.0));
+
+                            let shuffle_tt = if self.is_shuffle {
+                                "Случайный порядок включен"
+                            } else {
+                                "Случайный порядок выключен"
+                            };
+                            if ui.add(shuffle_btn).on_hover_text(shuffle_tt).clicked() {
+                                let _ = self.player_cmd_tx.send(PlayerCommand::ToggleShuffle);
+                            }
+
+                            // 2. Prev Button ⏮
+                            let prev = egui::Button::new("⏮").min_size(Vec2::new(30.0, 30.0));
+                            if ui.add(prev).on_hover_text("Предыдущий трек / В начало").clicked() {
                                 let _ = self.player_cmd_tx.send(PlayerCommand::PreviousTrack);
                             }
 
-                            // Воспроизведение / Пауза
+                            // 3. Play / Pause Button ▶ / ⏸
                             let play_icon = if self.is_playing { "⏸" } else { "▶" };
                             let play_btn = egui::Button::new(
                                 egui::RichText::new(play_icon)
                                     .color(Color32::BLACK)
-                                    .font(FontId::proportional(16.0)),
+                                    .font(FontId::proportional(15.0)),
                             )
                             .fill(Color32::from_rgb(255, 204, 0))
                             .rounding(Rounding::same(18.0))
-                            .min_size(Vec2::new(36.0, 36.0));
+                            .min_size(Vec2::new(34.0, 34.0));
 
                             if ui.add(play_btn).clicked() {
                                 let _ = self.player_cmd_tx.send(PlayerCommand::TogglePlayPause);
                             }
 
-                            // Следующий трек (0 мс задержки благодаря pre-buffering)
-                            let next = egui::Button::new("⏭").min_size(Vec2::new(32.0, 32.0));
-                            if ui.add(next).clicked() {
+                            // 4. Next Button ⏭
+                            let next = egui::Button::new("⏭").min_size(Vec2::new(30.0, 30.0));
+                            if ui.add(next).on_hover_text("Следующий трек").clicked() {
                                 let _ = self.player_cmd_tx.send(PlayerCommand::NextTrack);
+                            }
+
+                            // 5. Repeat Button 🔁 / 🔂
+                            let (repeat_icon, repeat_color, repeat_bg, repeat_tt) = match self.repeat_mode {
+                                RepeatMode::Off => ("🔁", Color32::from_rgb(140, 145, 160), Color32::TRANSPARENT, "Повтор выключен"),
+                                RepeatMode::All => ("🔁", Color32::from_rgb(255, 204, 0), Color32::from_rgba_unmultiplied(255, 204, 0, 30), "Повторять весь плейлист"),
+                                RepeatMode::One => ("🔂", Color32::from_rgb(255, 204, 0), Color32::from_rgba_unmultiplied(255, 204, 0, 40), "Повторять текущий трек"),
+                            };
+                            let repeat_btn = egui::Button::new(
+                                egui::RichText::new(repeat_icon)
+                                    .font(FontId::proportional(14.0))
+                                    .color(repeat_color),
+                            )
+                            .fill(repeat_bg)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(28.0, 28.0));
+
+                            if ui.add(repeat_btn).on_hover_text(repeat_tt).clicked() {
+                                let _ = self.player_cmd_tx.send(PlayerCommand::CycleRepeatMode);
                             }
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
 
-                        // Интерактивный таймлайн с перемоткой
+                        // Низ: таймлайн с перемоткой
+                        let slider_w = (desired_center_w - 85.0).clamp(100.0, 300.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-                            // Текущая позиция (ММ:СС)
                             let cur_sec = if self.is_seeking {
                                 self.seek_target_sec as u64
                             } else {
@@ -2038,11 +2262,10 @@ impl eframe::App for DesktopApp {
                             };
                             ui.label(
                                 egui::RichText::new(format!("{:02}:{:02}", cur_sec / 60, cur_sec % 60))
-                                    .font(FontId::monospace(11.5))
+                                    .font(FontId::monospace(11.0))
                                     .color(Color32::from_rgb(150, 155, 170)),
                             );
 
-                            // Слайдер перемотки
                             let total_sec = self.duration.as_secs_f32().max(1.0);
                             let mut slider_val = if self.is_seeking {
                                 self.seek_target_sec
@@ -2054,7 +2277,7 @@ impl eframe::App for DesktopApp {
                                 .show_value(false)
                                 .trailing_fill(true);
 
-                            let resp = ui.add_sized(Vec2::new(300.0, 14.0), slider);
+                            let resp = ui.add_sized(Vec2::new(slider_w, 14.0), slider);
                             if resp.drag_started() {
                                 self.is_seeking = true;
                             }
@@ -2068,140 +2291,140 @@ impl eframe::App for DesktopApp {
                                 let _ = self.player_cmd_tx.send(PlayerCommand::Seek(new_pos));
                             }
 
-                            // Полная длительность (ММ:СС)
                             let dur_sec = self.duration.as_secs();
                             ui.label(
                                 egui::RichText::new(format!("{:02}:{:02}", dur_sec / 60, dur_sec % 60))
-                                    .font(FontId::monospace(11.5))
+                                    .font(FontId::monospace(11.0))
                                     .color(Color32::from_rgb(110, 115, 130)),
                             );
                         });
                     });
-
-                    // Правый блок: кнопка переключения в HUD + кнопка сворачивания в трей + слайдер громкости
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(20.0);
-
-                        let hud_btn = egui::Button::new(
-                            egui::RichText::new("🗗 HUD")
-                                .font(FontId::proportional(12.5))
-                                .color(Color32::from_rgb(255, 204, 0))
-                                .strong(),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 30))
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(64.0, 26.0));
-
-                        if ui.add(hud_btn).on_hover_text("Компактный мини-плеер Always-On-Top (F11)").clicked() {
-                            self.switch_to_hud(ctx);
-                        }
-
-                        ui.add_space(8.0);
-
-                        let tray_btn = egui::Button::new(
-                            egui::RichText::new("📥 В трей")
-                                .font(FontId::proportional(12.0))
-                                .color(Color32::from_rgb(170, 175, 190)),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(68.0, 26.0));
-
-                        if ui.add(tray_btn).on_hover_text("Свернуть окно в системный трей Windows (музыка продолжит играть)").clicked() {
-                            #[cfg(target_os = "windows")]
-                            if let Some(tray) = &self.tray {
-                                tray.hide_window();
-                            }
-                            #[cfg(not(target_os = "windows"))]
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        }
-
-                        ui.add_space(8.0);
-
-                        // Кнопка открытия/закрытия панели очереди и истории
-                        let queue_label = if self.queue_tracks.is_empty() {
-                            "≡ Очередь".to_string()
-                        } else {
-                            format!("≡ {}", self.queue_tracks.len())
-                        };
-                        let is_q_active = self.is_queue_open;
-                        let queue_btn = egui::Button::new(
-                            egui::RichText::new(&queue_label)
-                                .font(FontId::proportional(12.0))
-                                .color(if is_q_active {
-                                    Color32::from_rgb(255, 204, 0)
-                                } else {
-                                    Color32::from_rgb(170, 175, 190)
-                                })
-                                .strong(),
-                        )
-                        .fill(if is_q_active {
-                            Color32::from_rgba_unmultiplied(255, 204, 0, 30)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-                        })
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(72.0, 26.0));
-
-                        if ui.add(queue_btn).on_hover_text("Очередь воспроизведения и история (Ctrl+Q)").clicked() {
-                            self.is_queue_open = !self.is_queue_open;
-                        }
-
-                        ui.add_space(14.0);
-
-                        let mut vol = self.volume;
-                        let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
-                            .show_value(false)
-                            .trailing_fill(true);
-                        let resp = ui.add_sized(Vec2::new(80.0, 18.0), slider);
-                        if resp.changed() {
-                            self.volume = vol;
-                            let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(vol));
-                        }
-
-                        let vol_pct = (self.volume * 100.0).round() as u32;
-                        let vol_icon = if self.volume == 0.0 {
-                            "🔇"
-                        } else if self.volume < 0.35 {
-                            "🔈"
-                        } else if self.volume < 0.70 {
-                            "🔉"
-                        } else {
-                            "🔊"
-                        };
-                        let mute_btn = egui::Button::new(
-                            egui::RichText::new(vol_icon)
-                                .font(FontId::proportional(14.0))
-                                .color(if self.volume == 0.0 {
-                                    Color32::from_rgb(230, 80, 80)
-                                } else {
-                                    Color32::from_rgb(180, 185, 200)
-                                }),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .frame(false);
-                        if ui.add(mute_btn).on_hover_text(format!("Громкость: {vol_pct}%\n(клик: без звука)")).clicked() {
-                            if self.volume > 0.0 {
-                                self.saved_unmute_volume = self.volume;
-                                self.volume = 0.0;
-                            } else {
-                                self.volume = if self.saved_unmute_volume > 0.05 {
-                                    self.saved_unmute_volume
-                                } else {
-                                    0.7
-                                };
-                            }
-                            let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(self.volume));
-                        }
-                    });
-
-                    if let Some(alb_id) = open_player_album {
-                        self.open_album(alb_id);
-                    }
-                    if let Some(art_id) = open_player_artist {
-                        self.open_artist(art_id);
-                    }
                 });
+
+                // --- РЕНДЕР ПРАВОЙ ЗОНЫ ---
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let hud_btn = egui::Button::new(
+                                egui::RichText::new("🗗 HUD")
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(255, 204, 0))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 30))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(58.0, 26.0));
+
+                            if ui.add(hud_btn).on_hover_text("Компактный мини-плеер Always-On-Top (F11)").clicked() {
+                                self.switch_to_hud(ctx);
+                            }
+
+                            ui.add_space(6.0);
+
+                            let tray_btn = egui::Button::new(
+                                egui::RichText::new("📥 В трей")
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgb(170, 175, 190)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(62.0, 26.0));
+
+                            if ui.add(tray_btn).on_hover_text("Свернуть окно в системный трей Windows").clicked() {
+                                #[cfg(target_os = "windows")]
+                                if let Some(tray) = &self.tray {
+                                    tray.hide_window();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            }
+
+                            ui.add_space(6.0);
+
+                            let queue_label = if self.queue_tracks.is_empty() {
+                                "≡ Очередь".to_string()
+                            } else {
+                                format!("≡ {}", self.queue_tracks.len())
+                            };
+                            let is_q_active = self.is_queue_open;
+                            let queue_btn = egui::Button::new(
+                                egui::RichText::new(&queue_label)
+                                    .font(FontId::proportional(11.5))
+                                    .color(if is_q_active {
+                                        Color32::from_rgb(255, 204, 0)
+                                    } else {
+                                        Color32::from_rgb(170, 175, 190)
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if is_q_active {
+                                Color32::from_rgba_unmultiplied(255, 204, 0, 30)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                            })
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(66.0, 26.0));
+
+                            if ui.add(queue_btn).on_hover_text("Очередь воспроизведения и история (Ctrl+Q)").clicked() {
+                                self.is_queue_open = !self.is_queue_open;
+                            }
+
+                            ui.add_space(10.0);
+
+                            let mut vol = self.volume;
+                            let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true);
+                            let resp = ui.add_sized(Vec2::new(60.0, 16.0), slider);
+                            if resp.changed() {
+                                self.volume = vol;
+                                let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(vol));
+                            }
+
+                            let vol_pct = (self.volume * 100.0).round() as u32;
+                            let vol_icon = if self.volume == 0.0 {
+                                "🔇"
+                            } else if self.volume < 0.35 {
+                                "🔈"
+                            } else if self.volume < 0.70 {
+                                "🔉"
+                            } else {
+                                "🔊"
+                            };
+                            let mute_btn = egui::Button::new(
+                                egui::RichText::new(vol_icon)
+                                    .font(FontId::proportional(13.5))
+                                    .color(if self.volume == 0.0 {
+                                        Color32::from_rgb(230, 80, 80)
+                                    } else {
+                                        Color32::from_rgb(180, 185, 200)
+                                    }),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .frame(false);
+                            if ui.add(mute_btn).on_hover_text(format!("Громкость: {vol_pct}%\n(клик: без звука)")).clicked() {
+                                if self.volume > 0.0 {
+                                    self.saved_unmute_volume = self.volume;
+                                    self.volume = 0.0;
+                                } else {
+                                    self.volume = if self.saved_unmute_volume > 0.05 {
+                                        self.saved_unmute_volume
+                                    } else {
+                                        0.7
+                                    };
+                                }
+                                let _ = self.player_cmd_tx.send(PlayerCommand::SetVolume(self.volume));
+                            }
+                        });
+                    });
+                });
+
+                if let Some(alb_id) = open_player_album {
+                    self.open_album(alb_id);
+                }
+                if let Some(art_id) = open_player_artist {
+                    self.open_artist(art_id);
+                }
             });
 
         // 2.5. Правая панель очереди воспроизведения и истории
@@ -2210,13 +2433,15 @@ impl eframe::App for DesktopApp {
         }
 
         // 3. Центральная область контента
-        egui::CentralPanel::default()
+        let central_panel_resp = egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(14, 15, 19)))
             .show(ctx, |ui| {
                 ui.add_space(24.0);
                 match self.active_tab {
                     Tab::MyWave => {
-                        egui::ScrollArea::vertical()
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt("my_wave_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.vertical_centered(|ui| {
@@ -2523,6 +2748,7 @@ impl eframe::App for DesktopApp {
 
                                 ui.add_space(32.0);
                             });
+                        self.content_scroll_id = Some(scroll_out.id);
                     }
                     Tab::Chart => {
                         let mut play_chart_idx = None;
@@ -2757,7 +2983,8 @@ impl eframe::App for DesktopApp {
                                             ui.separator();
 
                                             let row_height = 42.0;
-                                            egui::ScrollArea::vertical()
+                                            let scroll_out = egui::ScrollArea::vertical()
+                                                .id_salt("chart_tracks_scroll")
                                                 .auto_shrink([false, false])
                                                 .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
                                                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -2780,6 +3007,7 @@ impl eframe::App for DesktopApp {
                                                         }
                                                     }
                                                 });
+                                            self.content_scroll_id = Some(scroll_out.id);
 
                                             if let Some(idx) = play_chart_idx {
                                                 let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
@@ -2853,7 +3081,8 @@ impl eframe::App for DesktopApp {
 
                                         let mut pl_play_idx = None;
                                         let row_height = 42.0;
-                                        egui::ScrollArea::vertical()
+                                        let scroll_out = egui::ScrollArea::vertical()
+                                            .id_salt("personal_playlist_tracks_scroll")
                                             .auto_shrink([false, false])
                                             .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -2876,6 +3105,7 @@ impl eframe::App for DesktopApp {
                                                     }
                                                 }
                                             });
+                                        self.content_scroll_id = Some(scroll_out.id);
 
                                         if let Some(idx) = pl_play_idx {
                                             let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
@@ -2920,7 +3150,7 @@ impl eframe::App for DesktopApp {
                                                 .min_size(Vec2::new(30.0, 26.0));
 
                                                 if ui.add(next_btn).on_hover_text("Листать вправо (или колесиком мыши)").clicked() {
-                                                    self.personal_scroll_offset += 290.0;
+                                                    self.pending_carousel_scroll = Some(self.personal_scroll_offset + 290.0);
                                                 }
 
                                                 let prev_btn = egui::Button::new(
@@ -2933,7 +3163,7 @@ impl eframe::App for DesktopApp {
                                                 .min_size(Vec2::new(30.0, 26.0));
 
                                                 if ui.add(prev_btn).on_hover_text("Листать влево (или колесиком мыши)").clicked() {
-                                                    self.personal_scroll_offset = (self.personal_scroll_offset - 290.0).max(0.0);
+                                                    self.pending_carousel_scroll = Some((self.personal_scroll_offset - 290.0).max(0.0));
                                                 }
                                             });
                                         });
@@ -2959,12 +3189,16 @@ impl eframe::App for DesktopApp {
                                                     .color(Color32::from_rgb(150, 155, 170)),
                                             );
                                         } else {
-                                            let scroll_out = egui::ScrollArea::horizontal()
+                                            let mut scroll_area = egui::ScrollArea::horizontal()
                                                 .id_salt("personal_playlists_carousel")
-                                                .horizontal_scroll_offset(self.personal_scroll_offset)
                                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| {
+                                                .auto_shrink([false, false]);
+
+                                            if let Some(target_x) = self.pending_carousel_scroll.take() {
+                                                scroll_area = scroll_area.horizontal_scroll_offset(target_x);
+                                            }
+
+                                            let scroll_out = scroll_area.show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing = Vec2::new(16.0, 0.0);
 
@@ -3067,19 +3301,17 @@ impl eframe::App for DesktopApp {
                                             if ui.rect_contains_pointer(scroll_out.inner_rect) {
                                                 let scroll_delta = ui.input(|i| i.raw_scroll_delta);
                                                 if scroll_delta.y.abs() > 0.1 {
-                                                    // Прокрутка колесиком мыши вниз (delta.y < 0) -> листаем вправо!
-                                                    // Прокрутка колесиком мыши вверх (delta.y > 0) -> листаем влево!
-                                                    self.personal_scroll_offset = (cur_x - scroll_delta.y * 1.5).clamp(0.0, max_x);
+                                                    // Прокрутка колесиком мыши (delta.y) переводится в горизонтальный скролл
+                                                    let new_x = (cur_x - scroll_delta.y * 2.0).clamp(0.0, max_x);
+                                                    self.pending_carousel_scroll = Some(new_x);
                                                     ui.ctx().request_repaint();
                                                 } else if scroll_delta.x.abs() > 0.1 {
-                                                    self.personal_scroll_offset = (cur_x - scroll_delta.x * 1.5).clamp(0.0, max_x);
+                                                    let new_x = (cur_x - scroll_delta.x * 2.0).clamp(0.0, max_x);
+                                                    self.pending_carousel_scroll = Some(new_x);
                                                     ui.ctx().request_repaint();
-                                                } else {
-                                                    self.personal_scroll_offset = cur_x;
                                                 }
-                                            } else {
-                                                self.personal_scroll_offset = cur_x;
                                             }
+                                            self.personal_scroll_offset = cur_x;
                                         }
                                     }
                                 }
@@ -3176,7 +3408,8 @@ impl eframe::App for DesktopApp {
                                 let mut play_track_idx = None;
                                 let mut toggle_like_track = None;
 
-                                egui::ScrollArea::vertical()
+                                let scroll_out = egui::ScrollArea::vertical()
+                                    .id_salt("search_scroll")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         // 1. Исполнители (если найдены)
@@ -3401,6 +3634,7 @@ impl eframe::App for DesktopApp {
                                         });
                                     }
                                 }
+                                self.content_scroll_id = Some(scroll_out.id);
                             } else {
                                 ui.add_space(16.0);
                                 ui.label(
@@ -3467,13 +3701,78 @@ impl eframe::App for DesktopApp {
                                 .min_size(Vec2::new(140.0, 32.0));
 
                                 if ui.add(pl_btn).clicked() {
-                                    if self.collection_subtab != CollectionSubTab::Playlists {
+                                    if self.collection_subtab != CollectionSubTab::Playlists || self.selected_playlist.is_some() {
                                         self.push_nav_history();
                                     }
                                     self.collection_subtab = CollectionSubTab::Playlists;
+                                    self.selected_playlist = None;
                                     if !self.playlists_loaded && !self.is_loading_playlists {
                                         self.is_loading_playlists = true;
                                         let _ = self.player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+
+                                let albums_btn = egui::Button::new(
+                                    egui::RichText::new("💿 Альбомы")
+                                        .font(FontId::proportional(15.0))
+                                        .color(if self.collection_subtab == CollectionSubTab::Albums {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(140, 145, 160)
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if self.collection_subtab == CollectionSubTab::Albums {
+                                    Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                })
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(140.0, 32.0));
+
+                                if ui.add(albums_btn).clicked() {
+                                    if self.collection_subtab != CollectionSubTab::Albums || self.selected_playlist.is_some() {
+                                        self.push_nav_history();
+                                    }
+                                    self.collection_subtab = CollectionSubTab::Albums;
+                                    self.selected_playlist = None;
+                                    if !self.albums_loaded && !self.is_loading_albums {
+                                        self.is_loading_albums = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedAlbums);
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+
+                                let artists_btn = egui::Button::new(
+                                    egui::RichText::new("🎤 Исполнители")
+                                        .font(FontId::proportional(15.0))
+                                        .color(if self.collection_subtab == CollectionSubTab::Artists {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(140, 145, 160)
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if self.collection_subtab == CollectionSubTab::Artists {
+                                    Color32::from_rgba_unmultiplied(255, 204, 0, 40)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                })
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(140.0, 32.0));
+
+                                if ui.add(artists_btn).clicked() {
+                                    if self.collection_subtab != CollectionSubTab::Artists || self.selected_playlist.is_some() {
+                                        self.push_nav_history();
+                                    }
+                                    self.collection_subtab = CollectionSubTab::Artists;
+                                    self.selected_playlist = None;
+                                    if !self.artists_loaded && !self.is_loading_artists {
+                                        self.is_loading_artists = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedArtists);
                                     }
                                 }
                             });
@@ -3572,7 +3871,8 @@ impl eframe::App for DesktopApp {
                                         let tracks_snapshot = self.liked_tracks.clone();
                                         let total_rows = tracks_snapshot.len();
 
-                                        egui::ScrollArea::vertical()
+                                        let scroll_out = egui::ScrollArea::vertical()
+                                            .id_salt("liked_tracks_scroll")
                                             .auto_shrink([false, false])
                                             .show_rows(ui, row_height, total_rows, |ui, row_range| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -3596,6 +3896,7 @@ impl eframe::App for DesktopApp {
                                                     }
                                                 }
                                             });
+                                        self.content_scroll_id = Some(scroll_out.id);
 
                                         if let Some(t) = toggle_like_track {
                                             let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
@@ -3723,7 +4024,8 @@ impl eframe::App for DesktopApp {
                                             let mut pl_toggle_like = None;
                                             let row_height = 42.0;
 
-                                            egui::ScrollArea::vertical()
+                                            let scroll_out = egui::ScrollArea::vertical()
+                                                .id_salt("playlist_details_scroll")
                                                 .auto_shrink([false, false])
                                                 .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
                                                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -3747,6 +4049,7 @@ impl eframe::App for DesktopApp {
                                                         }
                                                     }
                                                 });
+                                            self.content_scroll_id = Some(scroll_out.id);
 
                                             if let Some(t) = pl_toggle_like {
                                                 let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
@@ -3793,6 +4096,26 @@ impl eframe::App for DesktopApp {
                                                         .color(Color32::from_rgb(140, 145, 160)),
                                                 );
                                             }
+
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.add_space(10.0);
+                                                let create_btn = egui::Button::new(
+                                                    egui::RichText::new("➕  Создать плейлист")
+                                                        .font(FontId::proportional(13.0))
+                                                        .color(Color32::BLACK)
+                                                        .strong(),
+                                                )
+                                                .fill(Color32::from_rgb(255, 204, 0))
+                                                .rounding(Rounding::same(8.0))
+                                                .min_size(Vec2::new(140.0, 30.0));
+
+                                                if ui.add(create_btn).clicked() {
+                                                    self.create_playlist_dialog_open = true;
+                                                    self.request_create_playlist_focus = true;
+                                                    self.new_playlist_title.clear();
+                                                    self.pending_add_to_playlist_track = None;
+                                                }
+                                            });
                                         });
 
                                         ui.add_space(10.0);
@@ -3818,15 +4141,170 @@ impl eframe::App for DesktopApp {
                                         } else {
                                             let mut open_kind = None;
 
-                                            egui::ScrollArea::vertical()
+                                            let scroll_out = egui::ScrollArea::vertical()
+                                                .id_salt("user_playlists_scroll")
+                                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 16.0);
+                                                    let avail_w = ui.available_width();
+                                                    let card_w = 170.0;
+                                                    let spacing = 16.0;
+                                                    let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
 
-                                                        for pl in &self.user_playlists {
-                                                            let card_w = 170.0;
-                                                            let card_h = 225.0;
+                                                    for chunk in self.user_playlists.chunks(cols) {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
+
+                                                            for pl in chunk {
+                                                                let card_h = 225.0;
+
+                                                                let frame = egui::Frame::none()
+                                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                                    .rounding(Rounding::same(8.0))
+                                                                    .inner_margin(egui::Margin::same(10.0));
+
+                                                                let card_resp = frame.show(ui, |ui| {
+                                                                    ui.set_width(card_w);
+                                                                    ui.set_height(card_h);
+                                                                    ui.vertical(|ui| {
+                                                                        // Обложка плейлиста (150x150)
+                                                                        let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
+                                                                        let mut rendered_cover = false;
+                                                                        if let Some(c_url) = pl.cover_url(200) {
+                                                                            if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                                ui.painter().image(
+                                                                                    tex.id(),
+                                                                                    cover_rect,
+                                                                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                    Color32::WHITE,
+                                                                                );
+                                                                                rendered_cover = true;
+                                                                            }
+                                                                        }
+                                                                        if !rendered_cover {
+                                                                            ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                                                            ui.painter().text(
+                                                                                cover_rect.center(),
+                                                                                egui::Align2::CENTER_CENTER,
+                                                                                "📁",
+                                                                                FontId::proportional(40.0),
+                                                                                Color32::from_rgb(255, 204, 0),
+                                                                            );
+                                                                        }
+                                                                        ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
+
+                                                                        ui.add_space(8.0);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(&pl.title)
+                                                                                    .font(FontId::proportional(14.0))
+                                                                                    .color(Color32::WHITE)
+                                                                                    .strong(),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        ui.label(
+                                                                            egui::RichText::new(format!("{} треков", pl.track_count))
+                                                                                .font(FontId::proportional(12.0))
+                                                                                .color(Color32::from_rgb(140, 145, 160)),
+                                                                        );
+                                                                    });
+                                                                });
+
+                                                                if card_resp.response.interact(egui::Sense::click()).clicked() {
+                                                                    open_kind = Some(pl.kind_id());
+                                                                }
+                                                            }
+                                                        });
+                                                        ui.add_space(spacing);
+                                                    }
+
+                                                    ui.add_space(40.0);
+                                                });
+                                            self.content_scroll_id = Some(scroll_out.id);
+
+                                            if let Some(kind) = open_kind {
+                                                self.push_nav_history();
+                                                self.is_loading_playlist_details = true;
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                                            }
+                                        }
+                                    }
+                                }
+                                CollectionSubTab::Albums => {
+                                    // Экран со списком сохраненных альбомов пользователя
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Мои альбомы")
+                                                .font(FontId::proportional(22.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+                                        if !self.liked_albums.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!("({} альбомов)", self.liked_albums.len()))
+                                                    .font(FontId::proportional(14.0))
+                                                    .color(Color32::from_rgb(140, 145, 160)),
+                                            );
+                                        }
+
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let refresh_btn = egui::Button::new(
+                                                egui::RichText::new("🔄 Обновить")
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::from_rgb(180, 185, 200)),
+                                            )
+                                            .fill(Color32::from_rgb(28, 30, 38))
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::new(95.0, 26.0));
+
+                                            if ui.add(refresh_btn).clicked() {
+                                                self.is_loading_albums = true;
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedAlbums);
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    if self.is_loading_albums && self.liked_albums.is_empty() {
+                                        ui.add_space(30.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.spinner();
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new("Загрузка ваших сохраненных альбомов из Яндекс Музыки...")
+                                                    .font(FontId::proportional(15.0))
+                                                    .color(Color32::from_rgb(255, 204, 0)),
+                                            );
+                                        });
+                                    } else if self.liked_albums.is_empty() {
+                                        ui.add_space(20.0);
+                                        ui.label(
+                                            egui::RichText::new("Сохраненные альбомы не найдены.")
+                                                .color(Color32::from_rgb(150, 155, 170)),
+                                        );
+                                    } else {
+                                        let mut open_alb_id = None;
+
+                                        let scroll_out = egui::ScrollArea::vertical()
+                                            .id_salt("liked_albums_scroll")
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let avail_w = ui.available_width();
+                                                let card_w = 170.0;
+                                                let spacing = 16.0;
+                                                let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
+
+                                                for chunk in self.liked_albums.chunks(cols) {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
+
+                                                        for alb in chunk {
+                                                            let card_h = 245.0;
 
                                                             let frame = egui::Frame::none()
                                                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
@@ -3837,10 +4315,10 @@ impl eframe::App for DesktopApp {
                                                                 ui.set_width(card_w);
                                                                 ui.set_height(card_h);
                                                                 ui.vertical(|ui| {
-                                                                    // Обложка плейлиста (150x150)
+                                                                    // Обложка альбома (150x150)
                                                                     let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
                                                                     let mut rendered_cover = false;
-                                                                    if let Some(c_url) = pl.cover_url(200) {
+                                                                    if let Some(c_url) = alb.cover_url(200) {
                                                                         if let Some(tex) = self.image_cache.get_or_load(&c_url) {
                                                                             ui.painter().image(
                                                                                 tex.id(),
@@ -3856,7 +4334,7 @@ impl eframe::App for DesktopApp {
                                                                         ui.painter().text(
                                                                             cover_rect.center(),
                                                                             egui::Align2::CENTER_CENTER,
-                                                                            "📁",
+                                                                            "💿",
                                                                             FontId::proportional(40.0),
                                                                             Color32::from_rgb(255, 204, 0),
                                                                         );
@@ -3864,32 +4342,242 @@ impl eframe::App for DesktopApp {
                                                                     ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
 
                                                                     ui.add_space(8.0);
-                                                                    ui.label(
-                                                                        egui::RichText::new(&pl.title)
-                                                                            .font(FontId::proportional(14.0))
-                                                                            .color(Color32::WHITE)
-                                                                            .strong(),
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(alb.title_or_default())
+                                                                                .font(FontId::proportional(14.0))
+                                                                                .color(Color32::WHITE)
+                                                                                .strong(),
+                                                                        )
+                                                                        .truncate(),
                                                                     );
-                                                                    ui.label(
-                                                                        egui::RichText::new(format!("{} треков", pl.track_count))
-                                                                            .font(FontId::proportional(12.0))
-                                                                            .color(Color32::from_rgb(140, 145, 160)),
-                                                                    );
+
+                                                                    let artist_text = alb.artist_names();
+                                                                    if !artist_text.is_empty() {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(&artist_text)
+                                                                                    .font(FontId::proportional(12.0))
+                                                                                    .color(Color32::from_rgb(170, 175, 190)),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    }
+
+                                                                    let meta_text = match (alb.year, alb.track_count) {
+                                                                        (Some(y), count) if count > 0 => format!("{y}  •  {count} треков"),
+                                                                        (Some(y), _) => format!("{y}"),
+                                                                        (None, count) if count > 0 => format!("{count} треков"),
+                                                                        _ => String::new(),
+                                                                    };
+                                                                    if !meta_text.is_empty() {
+                                                                        ui.label(
+                                                                            egui::RichText::new(meta_text)
+                                                                                .font(FontId::proportional(11.0))
+                                                                                .color(Color32::from_rgb(130, 135, 150)),
+                                                                        );
+                                                                    }
                                                                 });
                                                             });
 
                                                             if card_resp.response.interact(egui::Sense::click()).clicked() {
-                                                                open_kind = Some(pl.kind_id());
+                                                                if let Some(id) = alb.id_u64() {
+                                                                    open_alb_id = Some(id);
+                                                                }
                                                             }
                                                         }
                                                     });
-                                                });
+                                                    ui.add_space(spacing);
+                                                }
 
-                                            if let Some(kind) = open_kind {
-                                                self.push_nav_history();
-                                                self.is_loading_playlist_details = true;
-                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                                                ui.add_space(40.0);
+                                            });
+                                        self.content_scroll_id = Some(scroll_out.id);
+
+                                        if let Some(id) = open_alb_id {
+                                            self.open_album(id);
+                                        }
+                                    }
+                                }
+                                CollectionSubTab::Artists => {
+                                    if !self.artists_loaded && !self.is_loading_artists {
+                                        self.is_loading_artists = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedArtists);
+                                    }
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Мои исполнители")
+                                                .font(FontId::proportional(22.0))
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+                                        if !self.liked_artists.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!("({} исполнителей)", self.liked_artists.len()))
+                                                    .font(FontId::proportional(14.0))
+                                                    .color(Color32::from_rgb(140, 145, 160)),
+                                            );
+                                        }
+
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let refresh_btn = egui::Button::new(
+                                                egui::RichText::new("🔄 Обновить")
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::from_rgb(180, 185, 200)),
+                                            )
+                                            .fill(Color32::from_rgb(28, 30, 38))
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::new(95.0, 26.0));
+
+                                            if ui.add(refresh_btn).clicked() {
+                                                self.is_loading_artists = true;
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedArtists);
                                             }
+                                        });
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    if self.is_loading_artists && self.liked_artists.is_empty() {
+                                        ui.add_space(30.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.spinner();
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new("Загрузка ваших любимых исполнителей из Яндекс Музыки...")
+                                                    .font(FontId::proportional(15.0))
+                                                    .color(Color32::from_rgb(255, 204, 0)),
+                                            );
+                                        });
+                                    } else if self.liked_artists.is_empty() {
+                                        ui.add_space(20.0);
+                                        ui.label(
+                                            egui::RichText::new("Вы пока не добавили ни одного исполнителя в любимые.")
+                                                .color(Color32::from_rgb(150, 155, 170)),
+                                        );
+                                    } else {
+                                        let mut open_art_id = None;
+                                        let mut start_radio_station = None;
+
+                                        let scroll_out = egui::ScrollArea::vertical()
+                                            .id_salt("liked_artists_scroll")
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let avail_w = ui.available_width();
+                                                let card_w = 170.0;
+                                                let spacing = 16.0;
+                                                let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
+
+                                                for chunk in self.liked_artists.chunks(cols) {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
+
+                                                        for art in chunk {
+                                                            let card_h = 220.0;
+
+                                                            let frame = egui::Frame::none()
+                                                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                                .rounding(Rounding::same(10.0))
+                                                                .inner_margin(egui::Margin::same(10.0));
+
+                                                            let card_resp = frame.show(ui, |ui| {
+                                                                ui.set_width(card_w);
+                                                                ui.set_height(card_h);
+                                                                ui.vertical(|ui| {
+                                                                    // Круглая аватарка артиста (150x150, rounding 75)
+                                                                    let avatar_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
+                                                                    let mut rendered_avatar = false;
+                                                                    if let Some(c_url) = art.cover_url(200) {
+                                                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                            ui.painter().image(
+                                                                                tex.id(),
+                                                                                avatar_rect,
+                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                Color32::WHITE,
+                                                                            );
+                                                                            rendered_avatar = true;
+                                                                        }
+                                                                    }
+                                                                    if !rendered_avatar {
+                                                                        ui.painter().circle_filled(
+                                                                            avatar_rect.center(),
+                                                                            70.0,
+                                                                            Color32::from_rgb(32, 35, 45),
+                                                                        );
+                                                                        ui.painter().text(
+                                                                            avatar_rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "🎤",
+                                                                            FontId::proportional(40.0),
+                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        );
+                                                                    }
+                                                                    ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
+
+                                                                    ui.add_space(8.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(&art.name)
+                                                                                .font(FontId::proportional(14.0))
+                                                                                .color(Color32::WHITE)
+                                                                                .strong(),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+
+                                                                    let genre_text = if !art.genres.is_empty() {
+                                                                        art.genres.join(", ")
+                                                                    } else {
+                                                                        "Исполнитель".to_string()
+                                                                    };
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(genre_text)
+                                                                                .font(FontId::proportional(12.0))
+                                                                                .color(Color32::from_rgb(140, 145, 160)),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                });
+                                                            });
+
+                                                            if let Some(id) = art.id_u64() {
+                                                                card_resp.response.context_menu(|ui| {
+                                                                    if ui.button("🎤  Дискография").clicked() {
+                                                                        open_art_id = Some(id);
+                                                                        ui.close_menu();
+                                                                    }
+                                                                    if ui.button("📻  Волна по артисту").clicked() {
+                                                                        start_radio_station = Some(WaveStation::Artist {
+                                                                            id,
+                                                                            name: art.name.clone(),
+                                                                        });
+                                                                        ui.close_menu();
+                                                                    }
+                                                                });
+
+                                                                if card_resp.response.interact(egui::Sense::click()).clicked() {
+                                                                    open_art_id = Some(id);
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(spacing);
+                                                }
+
+                                                ui.add_space(40.0);
+                                            });
+                                        self.content_scroll_id = Some(scroll_out.id);
+
+                                        if let Some(id) = open_art_id {
+                                            self.open_artist(id);
+                                        }
+                                        if let Some(st) = start_radio_station {
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::PlayWaveStation(st));
                                         }
                                     }
                                 }
@@ -4050,7 +4738,8 @@ impl eframe::App for DesktopApp {
                                     let mut alb_open_artist = None;
                                     let row_height = 40.0;
 
-                                    egui::ScrollArea::vertical()
+                                    let scroll_out = egui::ScrollArea::vertical()
+                                        .id_salt("album_details_scroll")
                                         .auto_shrink([false, false])
                                         .show_rows(ui, row_height, tracks.len(), |ui, row_range| {
                                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -4070,6 +4759,7 @@ impl eframe::App for DesktopApp {
                                                 }
                                             }
                                         });
+                                    self.content_scroll_id = Some(scroll_out.id);
 
                                     if let Some(t) = alb_toggle_like {
                                         let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
@@ -4324,7 +5014,8 @@ impl eframe::App for DesktopApp {
                                     ui.separator();
 
                                     let row_height = 42.0;
-                                    egui::ScrollArea::vertical()
+                                    let scroll_out = egui::ScrollArea::vertical()
+                                        .id_salt("artist_all_tracks_scroll")
                                         .auto_shrink([false, false])
                                         .show_rows(ui, row_height, info.all_tracks.len(), |ui, row_range| {
                                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -4347,6 +5038,7 @@ impl eframe::App for DesktopApp {
                                                 }
                                             }
                                         });
+                                    self.content_scroll_id = Some(scroll_out.id);
 
                                     if let Some(idx) = pop_play_idx {
                                         let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
@@ -4355,7 +5047,8 @@ impl eframe::App for DesktopApp {
                                         });
                                     }
                                 } else {
-                                    egui::ScrollArea::vertical()
+                                    let scroll_out = egui::ScrollArea::vertical()
+                                        .id_salt("artist_details_scroll")
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             // 1. Популярные треки
@@ -4485,6 +5178,7 @@ impl eframe::App for DesktopApp {
                                                 });
                                             }
                                         });
+                                    self.content_scroll_id = Some(scroll_out.id);
 
                                     if let Some(idx) = pop_play_idx {
                                         let _ = self.player_cmd_tx.send(PlayerCommand::PlayTrackList {
@@ -4512,7 +5206,8 @@ impl eframe::App for DesktopApp {
                         });
                     }
                     Tab::Settings => {
-                        egui::ScrollArea::vertical()
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
@@ -4627,6 +5322,7 @@ impl eframe::App for DesktopApp {
                                             ("ПКМ по треку / ➕", "Контекстное меню: «Играть следующим», «В очередь», «Мне нравится»"),
                                             ("F11 / 🗗 HUD", "Переключение: Полный плеер ⟷ Плавающий AOD мини-плеер"),
                                             ("Скролл колесиком над HUD", "Плавная регулировка громкости мини-плеера со светящейся полосой"),
+                                            ("Клик колесиком (MMB)", "Режим автоскролла списков треков, альбомов и очередей (как в браузере)"),
                                         ];
 
                                         for (keys, desc) in app_shortcuts {
@@ -4649,9 +5345,13 @@ impl eframe::App for DesktopApp {
                                     ui.add_space(30.0);
                                 });
                             });
+                        self.content_scroll_id = Some(scroll_out.id);
                     }
                 }
             });
+
+        // 5. Обработка и визуализация режима Auto-Scroll (скролл колесиком мыши)
+        self.handle_autoscroll(ctx, central_panel_resp.response.rect);
     }
 }
 
@@ -5253,7 +5953,7 @@ impl DesktopApp {
                             let total_queue = self.queue_tracks.len();
                             let row_height = 42.0;
 
-                            egui::ScrollArea::vertical()
+                            let scroll_out = egui::ScrollArea::vertical()
                                 .id_salt("queue_tracks_scroll")
                                 .auto_shrink([false, false])
                                 .show_rows(ui, row_height, total_queue, |ui, row_range| {
@@ -5350,6 +6050,7 @@ impl DesktopApp {
                                         });
                                     }
                                 });
+                            self.queue_scroll_id = Some(scroll_out.id);
                         }
                     }
                     QueueSubTab::History => {
@@ -5401,7 +6102,7 @@ impl DesktopApp {
                             let total_hist = self.history_tracks.len();
                             let row_height = 42.0;
 
-                            egui::ScrollArea::vertical()
+                            let scroll_out = egui::ScrollArea::vertical()
                                 .id_salt("history_tracks_scroll")
                                 .auto_shrink([false, false])
                                 .show_rows(ui, row_height, total_hist, |ui, row_range| {
@@ -5490,6 +6191,7 @@ impl DesktopApp {
                                         });
                                     }
                                 });
+                            self.queue_scroll_id = Some(scroll_out.id);
                         }
                     }
                 }
@@ -5516,5 +6218,374 @@ impl DesktopApp {
         if clear_h {
             let _ = self.player_cmd_tx.send(PlayerCommand::ClearHistory);
         }
+
+        // Диалоговое окно создания нового плейлиста
+        if self.create_playlist_dialog_open {
+            let mut close = false;
+            let mut submit = false;
+
+            egui::Window::new("✨ Создать плейлист")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .min_width(320.0)
+                .show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Введите название нового плейлиста:")
+                            .color(Color32::from_rgb(200, 205, 220))
+                            .font(FontId::proportional(14.0)),
+                    );
+                    ui.add_space(8.0);
+
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_playlist_title)
+                            .hint_text("Название плейлиста")
+                            .desired_width(300.0)
+                            .font(FontId::proportional(14.0)),
+                    );
+
+                    if self.request_create_playlist_focus {
+                        te.request_focus();
+                        self.request_create_playlist_focus = false;
+                    }
+
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+
+                        let title_empty = self.new_playlist_title.trim().is_empty();
+                        ui.add_enabled_ui(!title_empty, |ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("Создать")
+                                    .color(Color32::BLACK)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(255, 204, 0))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(90.0, 26.0));
+
+                            if ui.add(btn).clicked() {
+                                submit = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                });
+
+            if submit && !self.new_playlist_title.trim().is_empty() {
+                let title = self.new_playlist_title.trim().to_string();
+                let _ = self.player_cmd_tx.send(PlayerCommand::CreatePlaylist { title });
+                self.new_playlist_title.clear();
+                self.create_playlist_dialog_open = false;
+            } else if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.new_playlist_title.clear();
+                self.create_playlist_dialog_open = false;
+                self.pending_add_to_playlist_track = None;
+            }
+        }
     }
 }
+
+impl DesktopApp {
+    /// Обработка клика средней кнопкой мыши (колесиком) для запуска автоскролла,
+    /// вычисление смещения и рисование нативного компаса прокрутки со стрелками.
+    fn handle_autoscroll(&mut self, ctx: &egui::Context, scrollable_rect: Rect) {
+        let pointer = ctx.input(|i| i.pointer.clone());
+        let mmb_pressed = pointer.button_pressed(egui::PointerButton::Middle);
+        let mmb_down = pointer.button_down(egui::PointerButton::Middle);
+        let mmb_released = pointer.button_released(egui::PointerButton::Middle);
+        let any_other_pressed = pointer.button_pressed(egui::PointerButton::Primary)
+            || pointer.button_pressed(egui::PointerButton::Secondary);
+
+        // 1. Активация автоскролла по нажатию MMB (down) внутри прокручиваемой области
+        let mut just_activated = false;
+        if mmb_pressed {
+            if let Some(pos) = pointer.latest_pos() {
+                let is_in_scrollable = scrollable_rect.contains(pos)
+                    || (self.is_queue_open
+                        && pos.x >= ctx.screen_rect().width() - 340.0
+                        && pos.y >= scrollable_rect.top()
+                        && pos.y <= scrollable_rect.bottom());
+
+                if self.autoscroll.is_some() {
+                    self.autoscroll = None;
+                } else if is_in_scrollable {
+                    let target_id = if self.is_queue_open && pos.x >= ctx.screen_rect().width() - 340.0 {
+                        self.queue_scroll_id
+                    } else {
+                        self.content_scroll_id
+                    };
+
+                    self.autoscroll = Some(AutoScrollState {
+                        anchor_pos: pos,
+                        start_time: Instant::now(),
+                        did_drag: false,
+                        target_scroll_id: target_id,
+                    });
+                    just_activated = true;
+                }
+            }
+        }
+
+        // 2. Если автоскролл активен — обновляем скролл и рендерим индикатор-компас
+        if let Some(mut state) = self.autoscroll {
+            let mut deactivate = false;
+
+            if !just_activated && (any_other_pressed || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+                deactivate = true;
+            }
+
+            if let Some(curr_pos) = pointer.latest_pos() {
+                let delta = curr_pos - state.anchor_pos;
+                let dist = delta.length();
+
+                if mmb_down && dist > 6.0 {
+                    state.did_drag = true;
+                }
+
+                // Если пользователь зажал MMB, потянул (drag) и отпустил — выключаем автоскролл
+                if state.did_drag && (mmb_released || !mmb_down) {
+                    deactivate = true;
+                }
+
+                if !deactivate {
+                    // Мертвая зона в 12 пикселей от центра якоря
+                    let deadzone = 12.0;
+                    if dist > deadzone {
+                        let speed_factor = 28.0; // Коэффициент скорости прокрутки
+                        let sign_y = delta.y.signum();
+                        let excess_y = (delta.y.abs() - deadzone).max(0.0);
+                        let scroll_vy = sign_y * (excess_y / speed_factor).powf(1.4) * 8.0;
+
+                        // Применяем смещение к активной ScrollArea через State::load / store
+                        let scroll_id = state.target_scroll_id.or(self.content_scroll_id);
+                        if let Some(target_id) = scroll_id {
+                            if let Some(mut scroll_state) = egui::containers::scroll_area::State::load(ctx, target_id) {
+                                let new_y = (scroll_state.offset.y + scroll_vy).max(0.0);
+                                scroll_state.offset.y = new_y;
+                                scroll_state.store(ctx, target_id);
+                            }
+                        }
+
+                        // Устанавливаем курсор соответствующего направления
+                        let cursor_icon = if delta.y > 0.0 {
+                            egui::CursorIcon::ResizeSouth
+                        } else {
+                            egui::CursorIcon::ResizeNorth
+                        };
+                        ctx.set_cursor_icon(cursor_icon);
+
+                        // Постоянная перерисовка во время активного движения для плавности 60 FPS
+                        ctx.request_repaint();
+                    } else {
+                        ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
+                    }
+
+                    // Отрисовка фирменного индикатора-компаса Auto-Scroll на верхнем слое
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("autoscroll_indicator_layer"),
+                    ));
+
+                    let center = state.anchor_pos;
+                    let radius = 17.0;
+
+                    // Полупрозрачный фоновый круг с мягкой тенью
+                    painter.circle_filled(
+                        center,
+                        radius + 2.0,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+                    );
+                    painter.circle_filled(
+                        center,
+                        radius,
+                        Color32::from_rgba_unmultiplied(24, 26, 32, 230),
+                    );
+                    painter.circle_stroke(
+                        center,
+                        radius,
+                        Stroke::new(1.8, Color32::from_rgb(255, 204, 0)),
+                    );
+
+                    // Центральная точка
+                    painter.circle_filled(center, 3.2, Color32::from_rgb(255, 204, 0));
+
+                    // Стрелка вверх ▲
+                    let arrow_up_color = if delta.y < -deadzone {
+                        Color32::from_rgb(255, 204, 0)
+                    } else {
+                        Color32::from_rgb(160, 165, 180)
+                    };
+                    painter.text(
+                        center + Vec2::new(0.0, -8.5),
+                        egui::Align2::CENTER_CENTER,
+                        "▲",
+                        FontId::proportional(10.0),
+                        arrow_up_color,
+                    );
+
+                    // Стрелка вниз ▼
+                    let arrow_down_color = if delta.y > deadzone {
+                        Color32::from_rgb(255, 204, 0)
+                    } else {
+                        Color32::from_rgb(160, 165, 180)
+                    };
+                    painter.text(
+                        center + Vec2::new(0.0, 8.5),
+                        egui::Align2::CENTER_CENTER,
+                        "▼",
+                        FontId::proportional(10.0),
+                        arrow_down_color,
+                    );
+
+                    self.autoscroll = Some(state);
+                } else {
+                    self.autoscroll = None;
+                }
+            } else if deactivate {
+                self.autoscroll = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_autoscroll_click_to_scroll_and_hold_drag() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = DesktopApp::new(tx, erx, 0.5);
+
+        let ctx = egui::Context::default();
+        let scroll_rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(500.0, 500.0));
+        let center = Pos2::new(200.0, 200.0);
+
+        // 1. Нажатие MMB (DOWN) внутри scrollable_rect активирует autoscroll
+        let input1 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input1, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_some(), "Autoscroll must be active on MMB press");
+        assert_eq!(app.autoscroll.as_ref().unwrap().anchor_pos, center);
+        assert!(!app.autoscroll.as_ref().unwrap().did_drag);
+
+        // 2. Отпускание MMB без перемещения (простой клик) НЕ должно деактивировать (click-to-scroll режим)
+        let input2 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Middle,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input2, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_some(), "Autoscroll must remain active in click-to-scroll mode");
+
+        // 3. Перемещение мыши вниз на 40px скроллит и оставляет режим активным
+        let pos_down = Pos2::new(200.0, 240.0);
+        let input3 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos_down),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input3, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_some(), "Autoscroll stays active during movement");
+
+        // 4. Клик левой кнопкой мыши (LMB) выключает режим click-to-scroll
+        let input4 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: pos_down,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input4, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_none(), "Autoscroll must deactivate on LMB click");
+
+        // 5. Тестируем Hold & Drag: зажал MMB, потянул вниз, отпустил
+        let input5 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input5, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_some());
+
+        // Двигаем мышь удерживая MMB
+        let input6 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos_down),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input6, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.as_ref().unwrap().did_drag, "did_drag must be true after moving >6px with MMB down");
+
+        // Отпускаем MMB
+        let input7 = egui::RawInput {
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: pos_down,
+                    button: egui::PointerButton::Middle,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input7, |ctx| {
+            app.handle_autoscroll(ctx, scroll_rect);
+        });
+        assert!(app.autoscroll.is_none(), "Autoscroll must deactivate immediately on MMB release when dragged");
+    }
+}
+
+
+
+

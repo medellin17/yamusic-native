@@ -491,6 +491,14 @@ impl Track {
         }
     }
 
+    pub fn id_u64(&self) -> Option<u64> {
+        match &self.id {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
     pub fn artist_names(&self) -> String {
         let resolved = self.resolved_artists();
         if resolved.is_empty() {
@@ -785,6 +793,30 @@ impl Album {
     }
 }
 
+/// Элемент ответа эндпоинта сохраненных альбомов пользователя (GET /users/{uid}/likes/albums)
+#[derive(Debug, Deserialize, Clone)]
+pub struct LikedAlbumIdItem {
+    pub id: Option<serde_json::Value>,
+    pub album: Option<Album>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+impl LikedAlbumIdItem {
+    pub fn get_id(&self) -> Option<u64> {
+        if let Some(album) = &self.album {
+            if let Some(id) = album.id_u64() {
+                return Some(id);
+            }
+        }
+        match &self.id {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ArtistTracksPage {
     #[serde(default)]
@@ -877,6 +909,78 @@ pub enum FeedbackEvent<'a> {
         #[serde(rename = "batchId")]
         batch_id: &'a str,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaylistVisibility {
+    Public,
+    Private,
+}
+
+impl PlaylistVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
+
+/// Элемент трека для операций модификации плейлиста (diff)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffTrackItem {
+    pub id: u64,
+    #[serde(rename = "albumId", skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<u64>,
+}
+
+impl DiffTrackItem {
+    pub fn new(id: u64) -> Self {
+        Self { id, album_id: None }
+    }
+
+    pub fn with_album(id: u64, album_id: u64) -> Self {
+        Self { id, album_id: Some(album_id) }
+    }
+}
+
+/// Дифференциальная операция над плейлистом
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum PlaylistDiffOperation {
+    Insert {
+        at: usize,
+        tracks: Vec<DiffTrackItem>,
+    },
+    Delete {
+        from: usize,
+        to: usize,
+    },
+}
+
+/// Элемент ответа эндпоинта сохраненных исполнителей пользователя (GET /users/{uid}/likes/artists)
+#[derive(Debug, Deserialize, Clone)]
+pub struct LikedArtistIdItem {
+    pub id: Option<serde_json::Value>,
+    pub artist: Option<Artist>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+impl LikedArtistIdItem {
+    pub fn get_id(&self) -> Option<u64> {
+        if let Some(artist) = &self.artist {
+            if let Some(id) = artist.id_u64() {
+                return Some(id);
+            }
+        }
+        match &self.id {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
