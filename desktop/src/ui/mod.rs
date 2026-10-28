@@ -19,12 +19,14 @@ pub fn run_desktop_app(
     player_cmd_tx: UnboundedSender<PlayerCommand>,
     player_event_rx: UnboundedReceiver<PlayerEvent>,
     initial_volume: f32,
+    start_in_tray: bool,
 ) -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 640.0])
             .with_min_inner_size([380.0, 74.0])
             .with_transparent(true)
+            .with_visible(!start_in_tray)
             .with_title("YaMusic — Native Rust Client"),
         ..Default::default()
     };
@@ -1046,6 +1048,12 @@ impl eframe::App for DesktopApp {
                     #[cfg(target_os = "windows")]
                     if let Some(tray) = &self.tray {
                         tray.update_tooltip(&format!("{} • {}", self.current_title, self.current_artist));
+                        if !tray.is_window_visible() {
+                            tray.show_notification(
+                                &self.current_title,
+                                &format!("{}\nYaMusic Desktop", self.current_artist),
+                            );
+                        }
                     }
                 }
                 PlayerEvent::LikedTracksLoaded(tracks) => {
@@ -3436,20 +3444,141 @@ impl eframe::App for DesktopApp {
                         });
                     }
                     Tab::Settings => {
-                        ui.vertical(|ui| {
-                            ui.add_space(20.0);
-                            ui.label(
-                                egui::RichText::new("Настройки плеера")
-                                    .font(FontId::proportional(22.0))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            );
-                            ui.add_space(14.0);
-                            ui.label(
-                                egui::RichText::new(format!("Статус движка: {}", self.status_text))
-                                    .color(Color32::from_rgb(160, 165, 180)),
-                            );
-                        });
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.label(
+                                        egui::RichText::new("Настройки и интеграция")
+                                            .font(FontId::proportional(22.0))
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Статус движка: {}", self.status_text))
+                                            .color(Color32::from_rgb(140, 145, 160))
+                                            .font(FontId::proportional(13.0)),
+                                    );
+
+                                    ui.add_space(20.0);
+
+                                    // Блок: Системная интеграция Windows
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("🪟 Интеграция с Windows")
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        let mut is_auto = crate::core::autostart::is_autostart_enabled();
+                                        if ui.checkbox(&mut is_auto, "Автозапуск со стартом Windows (в системном трее)").changed() {
+                                            let _ = crate::core::autostart::set_autostart_enabled(is_auto);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("При включении плеер стартует с Windows свернутым в трей с ключом --tray")
+                                                .font(FontId::proportional(11.0))
+                                                .color(Color32::from_rgb(130, 135, 150)),
+                                        );
+
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            egui::RichText::new("• Системный трей: сворачивание на [X] при активном воспроизведении\n• Всплывающие уведомления: показ названия трека при смене в фоне\n• Windows SMTC: управление через мультимедийные клавиши и Bluetooth")
+                                                .font(FontId::proportional(12.0))
+                                                .color(Color32::from_rgb(170, 175, 190)),
+                                        );
+                                    });
+
+                                    ui.add_space(16.0);
+
+                                    // Блок 1: Глобальные аппаратные клавиши (работают из любых окон, игр и трея)
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("⌨️ Глобальные горячие клавиши (из любых окон, приложений и игр)")
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        let global_shortcuts = [
+                                            ("Ctrl + Shift + Space", "Воспроизведение / Пауза"),
+                                            ("Ctrl + Shift + ➡", "Следующий трек (0 мс предзагрузка)"),
+                                            ("Ctrl + Shift + ⬅", "Предыдущий трек"),
+                                            ("Ctrl + Shift + L", "❤️ Поставить / снять отметку «Мне нравится»"),
+                                            ("Ctrl + Shift + H", "Развернуть / скрыть плеер из трея"),
+                                            ("Ctrl + Shift + ⬆ / ⬇", "Быстрая регулировка громкости (шаг ±5%)"),
+                                            ("Медиаклавиши / Bluetooth", "Аппаратное управление Play/Pause, Next, Prev"),
+                                        ];
+
+                                        for (keys, desc) in global_shortcuts {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([195.0, 19.0], egui::Label::new(
+                                                    egui::RichText::new(keys)
+                                                        .font(FontId::monospace(12.0))
+                                                        .color(Color32::from_rgb(255, 225, 120))
+                                                        .strong(),
+                                                ));
+                                                ui.label(
+                                                    egui::RichText::new(desc)
+                                                        .font(FontId::proportional(12.0))
+                                                        .color(Color32::from_rgb(205, 210, 225)),
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                    ui.add_space(14.0);
+
+                                    // Блок 2: Управление внутри приложения и навигация со стрелками / Alt
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("🎛️ Клавиши управления внутри плеера и в HUD-режиме")
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        let app_shortcuts = [
+                                            ("Alt + ➡", "Следующий трек"),
+                                            ("Alt + ⬅", "Предыдущий трек"),
+                                            ("Alt + ⬇ / ⬆", "Быстрое переключение вкладок меню (Моя Волна ↔ Поиск ↔ Коллекция ↔ Настройки)"),
+                                            ("Alt + ⬅ / ➡", "Навигация Назад / Вперёд по истории экранов (также Backspace и Mouse 4/5)"),
+                                            ("Space", "Воспроизведение / Пауза"),
+                                            ("⬆ / ⬇", "Регулировка громкости (шаг ±5% с сохранением)"),
+                                            ("⬅ / ➡", "Перемотка трека на ±5 секунд"),
+                                            ("Ctrl + F", "Быстрый переход в поиск с фокусом в строку"),
+                                            ("F11 / 🗗 HUD", "Переключение: Полный плеер ⟷ Плавающий AOD мини-плеер"),
+                                            ("Скролл колесиком над HUD", "Плавная регулировка громкости мини-плеера со светящейся полосой"),
+                                        ];
+
+                                        for (keys, desc) in app_shortcuts {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([195.0, 19.0], egui::Label::new(
+                                                    egui::RichText::new(keys)
+                                                        .font(FontId::monospace(12.0))
+                                                        .color(Color32::from_rgb(180, 215, 255))
+                                                        .strong(),
+                                                ));
+                                                ui.label(
+                                                    egui::RichText::new(desc)
+                                                        .font(FontId::proportional(12.0))
+                                                        .color(Color32::from_rgb(205, 210, 225)),
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                    ui.add_space(30.0);
+                                });
+                            });
                     }
                 }
             });

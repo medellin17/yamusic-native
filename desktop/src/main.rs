@@ -98,8 +98,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let start_in_tray = args.iter().any(|a| a == "--tray" || a == "--minimized");
+
     // Запуск GUI приложения eframe/egui
-    ui::run_desktop_app(player_cmd_tx, player_event_rx, initial_volume)?;
+    ui::run_desktop_app(player_cmd_tx, player_event_rx, initial_volume, start_in_tray)?;
     Ok(())
 }
 

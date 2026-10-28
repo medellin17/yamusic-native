@@ -49,6 +49,10 @@ pub enum PlayerCommand {
     },
     /// Переключить отметку «Мне нравится» для трека
     ToggleLike(Track),
+    /// Переключить отметку «Мне нравится» для текущего воспроизводимого трека
+    ToggleLikeCurrentTrack,
+    /// Скорректировать текущую громкость на дельту (например, +0.05 или -0.05)
+    AdjustVolume(f32),
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -290,6 +294,12 @@ impl PlayerService {
             }
             PlayerCommand::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
+                let _ = self.audio_cmd_tx.send(AudioCommand::SetVolume(self.volume));
+                let _ = self.event_tx.send(PlayerEvent::VolumeChanged(self.volume));
+                crate::core::config::save_volume(self.volume);
+            }
+            PlayerCommand::AdjustVolume(delta) => {
+                self.volume = (self.volume + delta).clamp(0.0, 1.0);
                 let _ = self.audio_cmd_tx.send(AudioCommand::SetVolume(self.volume));
                 let _ = self.event_tx.send(PlayerEvent::VolumeChanged(self.volume));
                 crate::core::config::save_volume(self.volume);
@@ -546,6 +556,11 @@ impl PlayerService {
                             }
                         }
                     });
+                }
+            }
+            PlayerCommand::ToggleLikeCurrentTrack => {
+                if let Some(track) = self.current_track.clone() {
+                    let _ = self.self_cmd_tx.send(PlayerCommand::ToggleLike(track));
                 }
             }
             PlayerCommand::InternalPreloaded { track_id, bytes } => {
