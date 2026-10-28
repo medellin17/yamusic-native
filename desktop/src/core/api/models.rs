@@ -244,6 +244,10 @@ impl Playlist {
             .into_iter()
             .filter_map(|item| {
                 let mut track = item.track?;
+                // Пропускаем удалённые треки-заглушки без названия и исполнителей
+                if track.title.trim().is_empty() && track.artists.is_empty() {
+                    return None;
+                }
                 if track.chart.is_none() && item.chart.is_some() {
                     track.chart = item.chart;
                 }
@@ -470,6 +474,7 @@ pub struct PlaylistItem {
 #[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Track {
     pub id: serde_json::Value,
+    #[serde(default)]
     pub title: String,
     #[serde(rename = "durationMs", default)]
     pub duration_ms: u64,

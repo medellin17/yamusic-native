@@ -3954,6 +3954,18 @@ impl eframe::App for DesktopApp {
                                             egui::RichText::new("В коллекции пока нет треков или они еще не синхронизированы.")
                                                 .color(Color32::from_rgb(150, 155, 170)),
                                         );
+                                        ui.add_space(10.0);
+                                        let sync_btn = egui::Button::new(
+                                            egui::RichText::new("🔄 Синхронизировать любимые треки")
+                                                .font(FontId::proportional(13.0))
+                                                .color(Color32::from_rgb(255, 204, 0)),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 25))
+                                        .rounding(Rounding::same(6.0));
+                                        if ui.add(sync_btn).clicked() {
+                                            self.is_loading_collection = true;
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+                                        }
                                     } else {
                                         // Шапка таблицы треков "Мне нравится"
                                         ui.horizontal(|ui| {
