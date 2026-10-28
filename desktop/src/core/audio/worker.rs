@@ -13,6 +13,7 @@ pub enum AudioCommand {
         title: String,
         artist: String,
         duration: Option<Duration>,
+        playback_id: u64,
     },
     Pause,
     Resume,
@@ -36,7 +37,9 @@ pub enum AudioEvent {
     },
     PlaybackPaused,
     PlaybackResumed,
-    PlaybackEnded,
+    PlaybackEnded {
+        playback_id: u64,
+    },
     VolumeChanged(f32),
     PositionUpdated(Duration),
     Error(String),
@@ -79,6 +82,7 @@ impl AudioWorker {
 
         let mut is_playing = false;
         let mut current_vol: f32 = initial_volume.clamp(0.0, 1.0);
+        let mut current_playback_id: u64 = 0;
 
         if let Some(s) = &sink {
             // Логарифмический расчёт громкости
@@ -93,7 +97,9 @@ impl AudioWorker {
                     title,
                     artist,
                     duration,
+                    playback_id,
                 }) => {
+                    current_playback_id = playback_id;
                     // Переинициализируем устройство при необходимости (например, после отключения наушников)
                     if sink.is_none() {
                         if let Ok(pair) = OutputStream::try_default() {
@@ -182,14 +188,18 @@ impl AudioWorker {
                         s.stop();
                     }
                     is_playing = false;
-                    let _ = event_tx.send(AudioEvent::PlaybackEnded);
+                    let _ = event_tx.send(AudioEvent::PlaybackEnded {
+                        playback_id: current_playback_id,
+                    });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if is_playing {
                         if let Some(s) = &sink {
                             if s.empty() {
                                 is_playing = false;
-                                let _ = event_tx.send(AudioEvent::PlaybackEnded);
+                                let _ = event_tx.send(AudioEvent::PlaybackEnded {
+                                    playback_id: current_playback_id,
+                                });
                             } else {
                                 let _ = event_tx.send(AudioEvent::PositionUpdated(s.get_pos()));
                             }

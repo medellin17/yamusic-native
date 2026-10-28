@@ -280,6 +280,7 @@ pub struct PlayerService {
     unshuffled_queue: VecDeque<Track>,
     last_config_save_time: Option<Instant>,
     pending_seek_on_start: Option<Duration>,
+    current_playback_id: u64,
 }
 
 impl PlayerService {
@@ -322,6 +323,7 @@ impl PlayerService {
             unshuffled_queue: VecDeque::new(),
             last_config_save_time: None,
             pending_seek_on_start: None,
+            current_playback_id: 0,
         };
 
         tokio::spawn(async move {
@@ -895,7 +897,8 @@ impl PlayerService {
                 if idx < self.playlist_previous_tracks.len() {
                     let track = self.playlist_previous_tracks[idx].clone();
                     // Сдвигаем текущий трек и последующие предыдущие в начало очереди
-                    if let Some(cur) = self.current_track.clone() {
+                    if let Some(cur) = self.current_track.take() {
+                        self.history.push(cur.clone());
                         self.queue.push_front(cur);
                     }
                     for t in self.playlist_previous_tracks.drain((idx + 1)..).rev() {
@@ -908,13 +911,19 @@ impl PlayerService {
             PlayerCommand::PlayQueueIndex(idx) => {
                 if idx < self.queue.len() {
                     let track = self.queue.remove(idx).unwrap();
-                    // Если трек выбран дальше по очереди, треки между текущим и выбранным уходят в previous_tracks
-                    if let Some(cur) = self.current_track.clone() {
-                        self.playlist_previous_tracks.push(cur);
-                    }
-                    for _ in 0..idx {
-                        if let Some(skipped) = self.queue.pop_front() {
-                            self.playlist_previous_tracks.push(skipped);
+                    // Если трек выбран дальше по очереди, текущий и пропущенные треки уходят в previous_tracks
+                    if self.playback_mode == PlaybackMode::Collection {
+                        if let Some(cur) = self.current_track.clone() {
+                            self.playlist_previous_tracks.push(cur);
+                        }
+                        for _ in 0..idx {
+                            if let Some(skipped) = self.queue.pop_front() {
+                                self.playlist_previous_tracks.push(skipped);
+                            }
+                        }
+                    } else {
+                        for _ in 0..idx {
+                            self.queue.pop_front();
                         }
                     }
                     self.play_track_directly(track).await;
@@ -1205,6 +1214,7 @@ impl PlayerService {
                     shuffle_tracks(&mut tracks);
                 }
                 self.queue = tracks.into();
+                self.playlist_previous_tracks.clear();
                 self.broadcast_queue_state();
             } else {
                 self.is_playing = false;
@@ -1223,6 +1233,12 @@ impl PlayerService {
             return;
         };
 
+        if self.playback_mode == PlaybackMode::Collection {
+            if let Some(cur) = self.current_track.clone() {
+                self.playlist_previous_tracks.push(cur);
+            }
+        }
+
         self.play_track_directly(track).await;
 
         // Предварительная фоновая подгрузка при истощении очереди только в режиме Моей Волны
@@ -1235,6 +1251,9 @@ impl PlayerService {
         if let Some(abort) = self.active_download_abort.take() {
             abort.abort();
         }
+
+        self.current_playback_id = self.current_playback_id.wrapping_add(1);
+        let p_id = self.current_playback_id;
 
         let track_id = track.id_string();
         self.last_track_id = Some(track_id.clone());
@@ -1269,6 +1288,7 @@ impl PlayerService {
                 title: track.title.clone(),
                 artist: track.artist_names(),
                 duration: Some(dur),
+                playback_id: p_id,
             });
 
             let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
@@ -1328,6 +1348,7 @@ impl PlayerService {
                                 title: track_for_bg.title.clone(),
                                 artist: track_for_bg.artist_names(),
                                 duration: Some(dur),
+                                playback_id: p_id,
                             });
 
                             let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
@@ -1439,6 +1460,14 @@ impl PlayerService {
                 self.queue.push_front(cur);
             }
             self.play_track_directly(prev).await;
+        } else if self.playback_mode == PlaybackMode::Collection {
+            // В режиме коллекции: если предыдущих треков в плейлисте нет — просто рестарт текущего в 0:00
+            if self.is_playing {
+                self.played_seconds = 0.0;
+                let _ = self.audio_cmd_tx.send(AudioCommand::Seek(Duration::ZERO));
+            } else if let Some(current) = self.current_track.clone() {
+                self.play_track_directly(current).await;
+            }
         } else if let Some(prev) = self.history.pop() {
             // 2. В режиме радио/волны: возвращаем трек из истории воспроизведения
             if let Some(cur) = self.current_track.take() {
@@ -1483,7 +1512,13 @@ impl PlayerService {
                 });
                 self.save_current_config_state();
             }
-            AudioEvent::PlaybackEnded => {
+            AudioEvent::PlaybackEnded { playback_id } => {
+                // Защита от гонок и устаревших событий: если трек уже был переключен пользователем,
+                // игнорируем событие завершения старого трека
+                if playback_id != self.current_playback_id {
+                    return;
+                }
+
                 self.is_playing = false;
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
@@ -1671,6 +1706,106 @@ mod tests {
         // Все 20 треков должны остаться, но порядок должен измениться
         assert_eq!(shuffled_ids.iter().collect::<std::collections::HashSet<_>>().len(), 20);
         assert_ne!(original_ids, shuffled_ids);
+    }
+
+    #[tokio::test]
+    async fn test_playlist_bidirectional_navigation() {
+        let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
+        let (_event_tx, audio_event_rx) = unbounded_channel();
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5);
+
+        let tracks = vec![
+            make_test_track(0, "Track 0"),
+            make_test_track(1, "Track 1"),
+            make_test_track(2, "Track 2"),
+            make_test_track(3, "Track 3"),
+            make_test_track(4, "Track 4"),
+        ];
+
+        // Запускаем воспроизведение со 2-го трека (индекс 1)
+        let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+            tracks: tracks.clone(),
+            start_index: 1,
+        });
+
+        // Ждем старта Track 1 и состояния очереди
+        loop {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                if let PlayerEvent::QueueStateUpdated { queue, previous_tracks, .. } = ev {
+                    if queue.len() == 3 && previous_tracks.len() == 1 {
+                        assert_eq!(previous_tracks[0].title, "Track 0");
+                        assert_eq!(queue[0].title, "Track 2");
+                        assert_eq!(queue[1].title, "Track 3");
+                        assert_eq!(queue[2].title, "Track 4");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Переходим вперед (NextTrack -> Track 2)
+        let _ = cmd_tx.send(PlayerCommand::NextTrack);
+        loop {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                if let PlayerEvent::QueueStateUpdated { queue, previous_tracks, .. } = ev {
+                    if queue.len() == 2 && previous_tracks.len() == 2 {
+                        assert_eq!(previous_tracks[0].title, "Track 0");
+                        assert_eq!(previous_tracks[1].title, "Track 1");
+                        assert_eq!(queue[0].title, "Track 3");
+                        assert_eq!(queue[1].title, "Track 4");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Переходим еще раз вперед (NextTrack -> Track 3)
+        let _ = cmd_tx.send(PlayerCommand::NextTrack);
+        loop {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                if let PlayerEvent::QueueStateUpdated { queue, previous_tracks, .. } = ev {
+                    if queue.len() == 1 && previous_tracks.len() == 3 {
+                        assert_eq!(previous_tracks[0].title, "Track 0");
+                        assert_eq!(previous_tracks[1].title, "Track 1");
+                        assert_eq!(previous_tracks[2].title, "Track 2");
+                        assert_eq!(queue[0].title, "Track 4");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Переходим назад (PreviousTrack -> Track 2)
+        let _ = cmd_tx.send(PlayerCommand::PreviousTrack);
+        loop {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                if let PlayerEvent::QueueStateUpdated { queue, previous_tracks, .. } = ev {
+                    if queue.len() == 2 && previous_tracks.len() == 2 {
+                        assert_eq!(previous_tracks[0].title, "Track 0");
+                        assert_eq!(previous_tracks[1].title, "Track 1");
+                        assert_eq!(queue[0].title, "Track 3");
+                        assert_eq!(queue[1].title, "Track 4");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Переходим еще раз назад (PreviousTrack -> Track 1)
+        let _ = cmd_tx.send(PlayerCommand::PreviousTrack);
+        loop {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                if let PlayerEvent::QueueStateUpdated { queue, previous_tracks, .. } = ev {
+                    if queue.len() == 3 && previous_tracks.len() == 1 {
+                        assert_eq!(previous_tracks[0].title, "Track 0");
+                        assert_eq!(queue[0].title, "Track 2");
+                        assert_eq!(queue[1].title, "Track 3");
+                        assert_eq!(queue[2].title, "Track 4");
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
