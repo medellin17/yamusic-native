@@ -8,6 +8,7 @@ use crate::core::api::{
     Album, Artist, ArtistBriefInfo, FeedbackEvent, GeneratedPlaylist, Playlist, PlaylistVisibility,
     SearchResult, Track, WaveStation, YandexApiClient,
 };
+use crate::core::audio::stream_reader::ProgressiveStreamBuffer;
 use crate::core::audio::worker::{AudioCommand, AudioEvent};
 
 #[derive(Debug, Clone)]
@@ -268,6 +269,7 @@ pub struct PlayerService {
     volume: f32,
     last_track_id: Option<String>,
     active_download_abort: Option<AbortHandle>,
+    active_stream_buffer: Option<ProgressiveStreamBuffer>,
     track_cache: VecDeque<(String, Vec<u8>)>,
     preload_abort: Option<AbortHandle>,
     played_seconds: f64,
@@ -294,6 +296,12 @@ impl PlayerService {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
 
+        let disk_cached_liked = crate::core::config::load_cached_liked_tracks();
+        let initial_liked_ids = disk_cached_liked
+            .as_ref()
+            .map(|tracks| tracks.iter().map(|t| t.id_string()).collect())
+            .unwrap_or_default();
+
         let mut service = Self {
             api_client,
             audio_cmd_tx,
@@ -311,11 +319,12 @@ impl PlayerService {
             volume: initial_volume.clamp(0.0, 1.0),
             last_track_id: None,
             active_download_abort: None,
+            active_stream_buffer: None,
             track_cache: VecDeque::with_capacity(6),
             preload_abort: None,
             played_seconds: 0.0,
-            cached_liked_tracks: None,
-            liked_track_ids: HashSet::new(),
+            cached_liked_tracks: disk_cached_liked,
+            liked_track_ids: initial_liked_ids,
             is_shuffle: false,
             repeat_mode: RepeatMode::Off,
             current_playlist_tracks: Vec::new(),
@@ -469,40 +478,36 @@ impl PlayerService {
                 let _ = self.audio_cmd_tx.send(AudioCommand::Seek(pos));
             }
             PlayerCommand::LoadLikedTracks => {
+                let has_cache = self.cached_liked_tracks.is_some();
                 if let Some(tracks) = &self.cached_liked_tracks {
+                    // МГНОВЕННАЯ ОТДАЧА ИЗ ДИСКОВОГО/RAM КЭША (0 мс)
                     let _ = self.event_tx.send(PlayerEvent::LikedTracksLoaded(tracks.clone()));
-                } else if let Some(api) = &self.api_client {
+                }
+
+                // Фоновая тихая синхронизация с сетью
+                if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
                     tokio::spawn(async move {
-                        let _ = event_tx.send(PlayerEvent::StatusChanged(
-                            "Загрузка любимых треков...".to_string(),
-                        ));
-                        match api_clone.get_account_status().await {
-                            Ok(status) => {
-                                let uid = status.account.uid;
-                                match api_clone.get_liked_tracks(uid).await {
-                                    Ok(tracks) => {
-                                        let count = tracks.len();
-                                        let _ = self_cmd_tx.send(PlayerCommand::InternalLikedLoaded(tracks.clone()));
-                                        let _ = event_tx.send(PlayerEvent::LikedTracksLoaded(tracks));
-                                        let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
-                                            "Загружено {} треков коллекции",
-                                            count
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = event_tx.send(PlayerEvent::Error(format!(
-                                            "Ошибка загрузки коллекции: {e}"
-                                        )));
-                                    }
+                        if !has_cache {
+                            let _ = event_tx.send(PlayerEvent::StatusChanged(
+                                "Загрузка любимых треков...".to_string(),
+                            ));
+                        }
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            if let Ok(tracks) = api_clone.get_liked_tracks(uid).await {
+                                let count = tracks.len();
+                                crate::core::config::save_cached_liked_tracks(&tracks);
+                                let _ = self_cmd_tx.send(PlayerCommand::InternalLikedLoaded(tracks.clone()));
+                                let _ = event_tx.send(PlayerEvent::LikedTracksLoaded(tracks));
+                                if !has_cache {
+                                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                        "Загружено {} треков коллекции",
+                                        count
+                                    )));
                                 }
-                            }
-                            Err(e) => {
-                                let _ = event_tx.send(PlayerEvent::Error(format!(
-                                    "Ошибка профиля: {e}"
-                                )));
                             }
                         }
                     });
@@ -1248,6 +1253,9 @@ impl PlayerService {
     }
 
     async fn play_track_directly(&mut self, track: Track) {
+        if let Some(buf) = self.active_stream_buffer.take() {
+            buf.abort();
+        }
         if let Some(abort) = self.active_download_abort.take() {
             abort.abort();
         }
@@ -1317,9 +1325,12 @@ impl PlayerService {
         }
 
         // 3. ПРОМАХ КЭША:
-        // Мгновенно останавливаем старый звук и отменяем фоновую предзагрузку,
-        // чтобы скачивание текущего трека получило 100% ширины интернет-канала без конкуренции!
+        // Мгновенно останавливаем старый звук, отменяем фоновую предзагрузку
+        // и сбрасываем предыдущий активный стрим
         let _ = self.audio_cmd_tx.send(AudioCommand::StopImmediate);
+        if let Some(buf) = self.active_stream_buffer.take() {
+            buf.abort();
+        }
         if let Some(abort) = self.preload_abort.take() {
             abort.abort();
         }
@@ -1332,50 +1343,87 @@ impl PlayerService {
         let station_id = self.current_station.station_id();
         let track_for_bg = track.clone();
 
+        let stream_buffer = ProgressiveStreamBuffer::new();
+        self.active_stream_buffer = Some(stream_buffer.clone());
+        let buf_for_bg = stream_buffer.clone();
+
         let handle = tokio::spawn(async move {
             let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
-                "Загрузка: {} — {}",
+                "Буферизация: {} — {}",
                 track_for_bg.title,
                 track_for_bg.artist_names()
             )));
 
             match api.get_stream_url(&track_id).await {
                 Ok(stream_url) => {
-                    match api.download_track_bytes(&stream_url).await {
-                        Ok(bytes) => {
-                            let _ = audio_tx.send(AudioCommand::PlayBytes {
-                                data: bytes.clone(),
-                                title: track_for_bg.title.clone(),
-                                artist: track_for_bg.artist_names(),
-                                duration: Some(dur),
-                                playback_id: p_id,
-                            });
+                    let bg_buf = buf_for_bg.clone();
+                    let api_stream = api.clone();
+                    let s_url = stream_url.clone();
+                    let t_id = track_id.clone();
+                    let s_cmd_tx = self_cmd_tx.clone();
+                    let e_tx = event_tx.clone();
 
-                            let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
-                                "Играет: {} — {}",
-                                track_for_bg.title,
-                                track_for_bg.artist_names()
-                            )));
-
-                            // Сохраняем трек в RAM-кэш и запускаем предзагрузку следующего трека
-                            let _ = self_cmd_tx.send(PlayerCommand::InternalPreloaded {
-                                track_id: track_id.clone(),
-                                bytes,
-                            });
-
-                            let fb = FeedbackEvent::TrackStarted {
-                                timestamp: current_iso_timestamp(),
-                                track_id: &track_id,
-                                batch_id: &batch_id,
-                            };
-                            let _ = api.send_station_feedback(&station_id, &fb).await;
+                    // Фоновый таск для непрерывной заливки чанков в поток
+                    let download_task = tokio::spawn(async move {
+                        if let Err(e) = api_stream.stream_track_into_buffer(&s_url, bg_buf.clone()).await {
+                            if !bg_buf.is_aborted() {
+                                let _ = e_tx.send(PlayerEvent::Error(format!("Ошибка потока: {e}")));
+                            }
+                        } else if !bg_buf.is_aborted() {
+                            // Трек полностью скачан в память: кэшируем и запускаем pre-buffering
+                            if let Ok(lock) = bg_buf.state.lock() {
+                                if lock.is_finished {
+                                    let _ = s_cmd_tx.send(PlayerCommand::InternalPreloaded {
+                                        track_id: t_id,
+                                        bytes: lock.data.clone(),
+                                    });
+                                }
+                            }
                         }
-                        Err(e) => {
-                            let _ = event_tx.send(PlayerEvent::Error(format!(
-                                "Ошибка скачивания потока: {e}"
-                            )));
+                    });
+
+                    // Ждем набора стартового чанка (~256 КБ или окончания короткого трека), чтобы мгновенно начать играть!
+                    let start_wait = std::time::Instant::now();
+                    const MIN_START_BYTES: usize = 256 * 1024;
+                    while !buf_for_bg.is_aborted() {
+                        let cur_len = buf_for_bg.current_len();
+                        let is_finished = buf_for_bg.state.lock().map(|s| s.is_finished).unwrap_or(false);
+                        if cur_len >= MIN_START_BYTES || is_finished {
+                            break;
                         }
+                        if start_wait.elapsed() > Duration::from_secs(10) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
+
+                    if buf_for_bg.is_aborted() {
+                        download_task.abort();
+                        return;
+                    }
+
+                    // МГНОВЕННЫЙ СТАРТ ВОСПРОИЗВЕДЕНИЯ через ProgressiveStreamReader
+                    let reader = buf_for_bg.reader();
+                    let _ = audio_tx.send(AudioCommand::PlayStream {
+                        reader,
+                        title: track_for_bg.title.clone(),
+                        artist: track_for_bg.artist_names(),
+                        duration: Some(dur),
+                        playback_id: p_id,
+                    });
+
+                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                        "Играет: {} — {}",
+                        track_for_bg.title,
+                        track_for_bg.artist_names()
+                    )));
+
+                    let fb = FeedbackEvent::TrackStarted {
+                        timestamp: current_iso_timestamp(),
+                        track_id: &track_id,
+                        batch_id: &batch_id,
+                    };
+                    let _ = api.send_station_feedback(&station_id, &fb).await;
                 }
                 Err(e) => {
                     let _ = event_tx.send(PlayerEvent::Error(format!(

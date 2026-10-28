@@ -4,12 +4,21 @@ use std::time::Duration;
 use rodio::{Decoder, OutputStream, Sink, Source};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::core::audio::stream_reader::ProgressiveStreamReader;
+
 /// Команды управления аудиодвижком
-#[derive(Debug)]
 pub enum AudioCommand {
     /// Воспроизвести трек из готового буфера байтов
     PlayBytes {
         data: Vec<u8>,
+        title: String,
+        artist: String,
+        duration: Option<Duration>,
+        playback_id: u64,
+    },
+    /// Воспроизвести трек через потоковый буфер чанков
+    PlayStream {
+        reader: ProgressiveStreamReader,
         title: String,
         artist: String,
         duration: Option<Duration>,
@@ -132,6 +141,48 @@ impl AudioWorker {
                             Err(e) => {
                                 is_playing = false;
                                 let _ = event_tx.send(AudioEvent::Error(format!("Ошибка декодирования: {e}")));
+                            }
+                        }
+                    }
+                }
+                Ok(AudioCommand::PlayStream {
+                    reader,
+                    title,
+                    artist,
+                    duration,
+                    playback_id,
+                }) => {
+                    current_playback_id = playback_id;
+                    if sink.is_none() {
+                        if let Ok(pair) = OutputStream::try_default() {
+                            sink = Sink::try_new(&pair.1).ok();
+                            stream_pair = Some(pair);
+                            if let Some(s) = &sink {
+                                s.set_volume(current_vol.powi(2));
+                            }
+                        }
+                    }
+
+                    if let Some(s) = &mut sink {
+                        s.stop();
+                        match Decoder::new(reader) {
+                            Ok(source) => {
+                                let total_dur = duration
+                                    .or_else(|| source.total_duration())
+                                    .unwrap_or(Duration::from_secs(180));
+
+                                s.append(source);
+                                s.play();
+                                is_playing = true;
+                                let _ = event_tx.send(AudioEvent::PlaybackStarted {
+                                    title,
+                                    artist,
+                                    duration: total_dur,
+                                });
+                            }
+                            Err(e) => {
+                                is_playing = false;
+                                let _ = event_tx.send(AudioEvent::Error(format!("Ошибка декодирования потока: {e}")));
                             }
                         }
                     }

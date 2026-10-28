@@ -42,6 +42,7 @@ impl ApiError {
 #[derive(Clone)]
 pub struct YandexApiClient {
     client: Client,
+    media_client: Client,
     pub token: String,
 }
 
@@ -56,11 +57,26 @@ impl YandexApiClient {
 
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(7))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
             .build()
             .expect("Failed to create reqwest client");
 
-        Self { client, token }
+        let mut media_headers = HeaderMap::new();
+        media_headers.insert(USER_AGENT, HeaderValue::from_static(APP_USER_AGENT));
+
+        let media_client = Client::builder()
+            .default_headers(media_headers)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("Failed to create media reqwest client");
+
+        Self {
+            client,
+            media_client,
+            token,
+        }
     }
 
     /// Проверяет статус аккаунта и наличие подписки Яндекс Плюс
@@ -306,9 +322,40 @@ impl YandexApiClient {
 
     /// Скачивает аудиофайл трека в буфер памяти (Vec<u8>)
     pub async fn download_track_bytes(&self, stream_url: &str) -> Result<Vec<u8>, ApiError> {
-        let resp = self.client.get(stream_url).send().await?.error_for_status()?;
+        let resp = self.media_client.get(stream_url).send().await?.error_for_status()?;
         let bytes = resp.bytes().await?;
         Ok(bytes.to_vec())
+    }
+
+    /// Запускает асинхронное потоковое скачивание аудиофайла чанками в ProgressiveStreamBuffer
+    pub async fn stream_track_into_buffer(
+        &self,
+        stream_url: &str,
+        buffer: crate::core::audio::ProgressiveStreamBuffer,
+    ) -> Result<(), ApiError> {
+        let mut resp = self.media_client.get(stream_url).send().await?.error_for_status()?;
+        if let Some(len) = resp.content_length() {
+            buffer.set_total_size(len);
+        }
+
+        while let Some(chunk_res) = resp.chunk().await.transpose() {
+            if buffer.is_aborted() {
+                return Ok(());
+            }
+            match chunk_res {
+                Ok(chunk) => {
+                    buffer.append_chunk(&chunk);
+                }
+                Err(e) => {
+                    let err_msg = format!("Ошибка чтения потока: {e}");
+                    buffer.set_error(err_msg.clone());
+                    return Err(ApiError::Network(e));
+                }
+            }
+        }
+
+        buffer.finish();
+        Ok(())
     }
 
     /// Отправляет feedback-событие для обучения «Моей Волны» по конкретной станции

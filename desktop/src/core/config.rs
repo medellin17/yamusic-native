@@ -90,6 +90,32 @@ pub fn save_last_track_state(
     save_config(&config);
 }
 
+/// Путь к файлу кэша любимых треков (%APPDATA%\yamusic-desktop\liked_tracks.json)
+pub fn get_liked_tracks_cache_path() -> PathBuf {
+    crate::core::auth::get_app_dir().join("liked_tracks.json")
+}
+
+/// Быстро загружает кэшированный список любимых треков с диска (за 2-5 мс)
+pub fn load_cached_liked_tracks() -> Option<Vec<Track>> {
+    let path = get_liked_tracks_cache_path();
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&content) {
+                return Some(tracks);
+            }
+        }
+    }
+    None
+}
+
+/// Сохраняет актуализированный список любимых треков в кэш на диске
+pub fn save_cached_liked_tracks(tracks: &[Track]) {
+    let path = get_liked_tracks_cache_path();
+    if let Ok(json) = serde_json::to_string(tracks) {
+        let _ = fs::write(path, json);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
