@@ -240,8 +240,199 @@ impl Playlist {
     }
 
     pub fn into_tracks(self) -> Vec<Track> {
-        self.tracks.into_iter().filter_map(|item| item.track).collect()
+        self.tracks
+            .into_iter()
+            .filter_map(|item| {
+                let mut track = item.track?;
+                if track.chart.is_none() && item.chart.is_some() {
+                    track.chart = item.chart;
+                }
+                Some(track)
+            })
+            .collect()
     }
+}
+
+/// Динамика позиции трека в чарте
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartProgress {
+    Same,
+    Up,
+    Down,
+    New,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ChartProgress {
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Up => "▲",
+            Self::Down => "▼",
+            Self::Same => "―",
+            Self::New => "★",
+            Self::Unknown => "",
+        }
+    }
+}
+
+/// Метаданные трека в чарте
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ChartInfo {
+    pub position: u32,
+    #[serde(default = "default_chart_progress")]
+    pub progress: ChartProgress,
+    pub listeners: Option<u64>,
+    pub shift: Option<i32>,
+    #[serde(rename = "bgColor")]
+    pub bg_color: Option<String>,
+}
+
+fn default_chart_progress() -> ChartProgress {
+    ChartProgress::Same
+}
+
+/// Элемент меню выбора региона чарта (Россия / Весь мир)
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ChartMenuItem {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct ChartMenu {
+    #[serde(default)]
+    pub items: Vec<ChartMenuItem>,
+}
+
+/// Ответ эндпоинта GET /landing3/chart
+#[derive(Debug, Deserialize, Clone)]
+pub struct LandingChartResult {
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub block_type: Option<String>,
+    pub title: Option<String>,
+    #[serde(rename = "chartDescription")]
+    pub chart_description: Option<String>,
+    pub menu: Option<ChartMenu>,
+    pub chart: Playlist,
+}
+
+/// Канонические типы персональных умных плейлистов
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersonalPlaylistType {
+    /// «Плейлист дня»
+    PlaylistOfTheDay,
+    /// «Премьера»
+    Premiere,
+    /// «Дежавю»
+    DejaVu,
+    /// «Тайник»
+    MissedLikes,
+    /// Другой / специализированный
+    Other,
+}
+
+impl PersonalPlaylistType {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::PlaylistOfTheDay => "Плейлист дня",
+            Self::Premiere => "Премьера",
+            Self::DejaVu => "Дежавю",
+            Self::MissedLikes => "Тайник",
+            Self::Other => "Подборка",
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::PlaylistOfTheDay => "🌅",
+            Self::Premiere => "🚀",
+            Self::DejaVu => "💫",
+            Self::MissedLikes => "🗝️",
+            Self::Other => "✨",
+        }
+    }
+
+    pub fn default_description(&self) -> &'static str {
+        match self {
+            Self::PlaylistOfTheDay => "Каждый день — персональная подборка свежих и любимых треков",
+            Self::Premiere => "Самые яркие новинки по вашему музыкальному вкусу",
+            Self::DejaVu => "Треки, которые вы ещё не слушали, но они точно вам понравятся",
+            Self::MissedLikes => "Забытые любимые треки из вашей коллекции",
+            Self::Other => "Персональная подборка треков от алгоритмов Яндекс Музыки",
+        }
+    }
+}
+
+/// Обертка сгенерированного плейлиста в ответе API
+#[derive(Debug, Deserialize, Clone)]
+pub struct GeneratedPlaylist {
+    #[serde(rename = "type")]
+    pub playlist_type: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(rename = "previewDescription")]
+    pub preview_description: Option<String>,
+    pub data: Playlist,
+}
+
+impl GeneratedPlaylist {
+    pub fn kind_type(&self) -> PersonalPlaylistType {
+        match self.playlist_type.as_str() {
+            "playlistOfTheDay" => PersonalPlaylistType::PlaylistOfTheDay,
+            "recentTracks" => PersonalPlaylistType::Premiere,
+            "neverHeard" => PersonalPlaylistType::DejaVu,
+            "missedLikes" => PersonalPlaylistType::MissedLikes,
+            _ => {
+                let title = self.data.title.to_lowercase();
+                if title.contains("дня") {
+                    PersonalPlaylistType::PlaylistOfTheDay
+                } else if title.contains("премьер") {
+                    PersonalPlaylistType::Premiere
+                } else if title.contains("дежавю") {
+                    PersonalPlaylistType::DejaVu
+                } else if title.contains("тайник") {
+                    PersonalPlaylistType::MissedLikes
+                } else {
+                    PersonalPlaylistType::Other
+                }
+            }
+        }
+    }
+}
+
+/// Модель для парсинга GET /landing3?blocks=personalplaylists
+#[derive(Debug, Deserialize)]
+pub struct PersonalPlaylistsBlock {
+    #[serde(default)]
+    pub entities: Vec<PersonalPlaylistEntity>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PersonalPlaylistEntity {
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub entity_type: Option<String>,
+    pub data: GeneratedPlaylist,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LandingPersonalPlaylistsResult {
+    #[serde(default)]
+    pub blocks: Vec<PersonalPlaylistsBlock>,
+}
+
+/// Ответ эндпоинта GET /feed (альтернативный источник)
+#[derive(Debug, Deserialize)]
+pub struct FeedResult {
+    #[serde(rename = "generatedPlaylists", default)]
+    pub generated_playlists: Vec<GeneratedPlaylist>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -273,6 +464,7 @@ pub struct PlaylistItem {
     pub recent: Option<bool>,
     #[serde(rename = "originalIndex")]
     pub original_index: Option<u32>,
+    pub chart: Option<ChartInfo>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -287,6 +479,7 @@ pub struct Track {
     pub albums: Vec<Album>,
     #[serde(rename = "coverUri")]
     pub cover_uri: Option<String>,
+    pub chart: Option<ChartInfo>,
 }
 
 impl Track {
@@ -747,5 +940,66 @@ mod tests {
         let json = serde_json::to_string(&st).expect("serialize");
         let parsed: WaveStation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(st, parsed);
+    }
+
+    #[test]
+    fn test_chart_progress_icons_and_serde() {
+        assert_eq!(ChartProgress::Up.icon(), "▲");
+        assert_eq!(ChartProgress::Down.icon(), "▼");
+        assert_eq!(ChartProgress::Same.icon(), "―");
+        assert_eq!(ChartProgress::New.icon(), "★");
+
+        let json = r#"{"position": 1, "progress": "up", "listeners": 150000, "shift": 3}"#;
+        let info: ChartInfo = serde_json::from_str(json).expect("chart info parse");
+        assert_eq!(info.position, 1);
+        assert_eq!(info.progress, ChartProgress::Up);
+        assert_eq!(info.listeners, Some(150000));
+        assert_eq!(info.shift, Some(3));
+    }
+
+    #[test]
+    fn test_generated_playlist_type_detection() {
+        let make_gp = |pt: &str, title: &str| GeneratedPlaylist {
+            playlist_type: pt.to_string(),
+            ready: true,
+            notify: false,
+            preview_description: None,
+            data: Playlist {
+                uid: Some(123),
+                kind: Some(456),
+                title: title.to_string(),
+                description: None,
+                track_count: 50,
+                cover: None,
+                og_image: None,
+                revision: None,
+                snapshot: None,
+                duration_ms: None,
+                visibility: None,
+                owner: None,
+                created: None,
+                modified: None,
+                tracks: vec![],
+            },
+        };
+
+        let daily = make_gp("playlistOfTheDay", "Плейлист дня");
+        assert_eq!(daily.kind_type(), PersonalPlaylistType::PlaylistOfTheDay);
+        assert_eq!(daily.kind_type().icon(), "🌅");
+
+        let premiere = make_gp("recentTracks", "Премьера");
+        assert_eq!(premiere.kind_type(), PersonalPlaylistType::Premiere);
+        assert_eq!(premiere.kind_type().icon(), "🚀");
+
+        let dejavu = make_gp("neverHeard", "Дежавю");
+        assert_eq!(dejavu.kind_type(), PersonalPlaylistType::DejaVu);
+        assert_eq!(dejavu.kind_type().icon(), "💫");
+
+        let missed = make_gp("missedLikes", "Тайник");
+        assert_eq!(missed.kind_type(), PersonalPlaylistType::MissedLikes);
+        assert_eq!(missed.kind_type().icon(), "🗝️");
+
+        let fallback = make_gp("customAlgo", "Супер Премьеры месяца");
+        assert_eq!(fallback.kind_type(), PersonalPlaylistType::Premiere);
     }
 }

@@ -5,8 +5,8 @@ use reqwest::Client;
 
 use super::models::{
     AccountStatus, AlbumWithTracks, ApiResponse, ArtistBriefInfo, ArtistTracksPage,
-    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, Playlist, SearchResult, StationTracksResult,
-    Track,
+    DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist, LandingChartResult,
+    LandingPersonalPlaylistsResult, Playlist, SearchResult, StationTracksResult, Track,
 };
 
 pub const DEFAULT_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
@@ -103,6 +103,47 @@ impl YandexApiClient {
     /// Получает список любимых треков пользователя (плейлист 3 "Мне нравится")
     pub async fn get_liked_tracks(&self, uid: u64) -> Result<Vec<Track>, ApiError> {
         self.get_playlist_tracks(uid, 3).await
+    }
+
+    /// Получает чарт (Топ-100 треков).
+    /// chart_type: None или Some("russia") для чарта России, Some("world") для мирового чарта.
+    /// GET /landing3/chart или GET /landing3/chart/{chart_type}
+    pub async fn get_chart(&self, chart_type: Option<&str>) -> Result<Playlist, ApiError> {
+        let url = match chart_type {
+            Some(t) if !t.is_empty() => format!("{BASE_URL}/landing3/chart/{t}"),
+            _ => format!("{BASE_URL}/landing3/chart"),
+        };
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<LandingChartResult> = resp.json().await?;
+        Ok(body.result.chart)
+    }
+
+    /// Получает список умных персональных плейлистов дня («Плейлист дня», «Премьера», «Дежавю», «Тайник»).
+    /// Работает через быстрый эндпоинт GET /landing3?blocks=personalplaylists (~160 мс).
+    pub async fn get_personal_playlists(&self) -> Result<Vec<GeneratedPlaylist>, ApiError> {
+        let url = format!("{BASE_URL}/landing3?blocks=personalplaylists");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<LandingPersonalPlaylistsResult> = resp.json().await?;
+        
+        let playlists = body.result.blocks
+            .into_iter()
+            .flat_map(|b| b.entities)
+            .map(|e| e.data)
+            .collect();
+            
+        Ok(playlists)
+    }
+
+    /// Загружает полный список треков для сгенерированного умного плейлиста.
+    /// Использует его индивидуальные uid и kind через GET /users/{uid}/playlists/{kind}?rich-tracks=true.
+    pub async fn get_generated_playlist_tracks(&self, playlist: &GeneratedPlaylist) -> Result<Vec<Track>, ApiError> {
+        let uid = playlist.data.uid.ok_or_else(|| {
+            ApiError::Format("Отсутствует UID в сгенерированном плейлисте".to_string())
+        })?;
+        let kind = playlist.data.kind.ok_or_else(|| {
+            ApiError::Format("Отсутствует kind в сгенерированном плейлисте".to_string())
+        })?;
+        self.get_playlist_tracks(uid, kind).await
     }
 
     /// Получает метаданные альбома с полным списком треков по всем дискам (`volumes`)
@@ -439,6 +480,73 @@ mod tests {
                 ))
             );
             assert!(res.is_ok(), "Live search failed: {:?}", res.err());
+        }
+    }
+
+    #[test]
+    fn test_landing_chart_result_deserialization() {
+        let json = r#"{
+            "id": "TVF5Kj5J",
+            "type": "chart",
+            "title": "Треки, популярные на Яндекс Музыке прямо сейчас",
+            "chartDescription": "Слушателей за день",
+            "menu": {
+                "items": [
+                    { "title": "Россия", "url": "russia", "selected": true },
+                    { "title": "Глобальный чарт", "url": "world", "selected": false }
+                ]
+            },
+            "chart": {
+                "uid": 414787002,
+                "kind": 1076,
+                "title": "Чарт",
+                "trackCount": 1,
+                "tracks": [
+                    {
+                        "id": 12345,
+                        "track": {
+                            "id": 12345,
+                            "title": "Тестовый трек",
+                            "durationMs": 180000,
+                            "artists": [{"id": 1, "name": "Исполнитель"}],
+                            "albums": []
+                        },
+                        "chart": {
+                            "position": 1,
+                            "progress": "same",
+                            "listeners": 10000,
+                            "shift": 0
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let res: LandingChartResult = serde_json::from_str(json).expect("deserialize LandingChartResult");
+        assert_eq!(res.chart.tracks.len(), 1);
+        let tracks = res.chart.into_tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Тестовый трек");
+        assert_eq!(tracks[0].chart.as_ref().map(|c| c.position), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_live_chart_and_personal_playlists() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token);
+            let chart_res = client.get_chart(None).await;
+            assert!(chart_res.is_ok(), "Get chart failed: {:?}", chart_res.err());
+            let chart = chart_res.unwrap();
+            assert!(!chart.tracks.is_empty(), "Chart tracks should not be empty");
+            println!("LIVE CHART TRACKS COUNT: {}", chart.tracks.len());
+
+            let playlists_res = client.get_personal_playlists().await;
+            assert!(playlists_res.is_ok(), "Get personal playlists failed: {:?}", playlists_res.err());
+            let playlists = playlists_res.unwrap();
+            assert!(!playlists.is_empty(), "Personal playlists should not be empty");
+            println!("LIVE PERSONAL PLAYLISTS COUNT: {}", playlists.len());
+            for pl in &playlists {
+                println!(" - [{:?}] {} (uid: {:?}, kind: {:?})", pl.kind_type(), pl.data.title, pl.data.uid, pl.data.kind);
+            }
         }
     }
 }

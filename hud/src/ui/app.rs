@@ -253,17 +253,6 @@ impl eframe::App for HudApp {
                 Stroke::new(1.0, glass_border),
             );
 
-            // Верхний внутренний белый блик фаски полированного стекла
-            let highlight_rect = card_rect.shrink(1.0);
-            let highlight_stroke = Color32::from_rgba_unmultiplied(255, 255, 255, 190);
-            ui.painter().line_segment(
-                [
-                    Pos2::new(highlight_rect.min.x + 18.0, highlight_rect.min.y + 0.5),
-                    Pos2::new(highlight_rect.max.x - 18.0, highlight_rect.min.y + 0.5),
-                ],
-                Stroke::new(1.0, highlight_stroke),
-            );
-
             // 5. Отрисовка содержимого с жестким клиппингом по границам капсулы
             ui.set_clip_rect(card_rect);
 

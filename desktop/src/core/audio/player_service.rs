@@ -5,8 +5,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
 use crate::core::api::{
-    Album, ArtistBriefInfo, FeedbackEvent, Playlist, SearchResult, Track, WaveStation,
-    YandexApiClient,
+    Album, ArtistBriefInfo, FeedbackEvent, GeneratedPlaylist, Playlist, SearchResult, Track,
+    WaveStation, YandexApiClient,
 };
 use crate::core::audio::worker::{AudioCommand, AudioEvent};
 
@@ -42,6 +42,15 @@ pub enum PlayerCommand {
     LoadArtistDetails { artist_id: u64 },
     /// Выполнить глобальный поиск по каталогу Яндекс Музыки
     SearchQuery { query: String },
+    /// Загрузить чарт (Топ-100) по региону (None / Some("russia") / Some("world"))
+    LoadChart { region: Option<String> },
+    /// Загрузить персональные умные плейлисты дня
+    LoadPersonalPlaylists,
+    /// Загрузить треки персонального сгенерированного плейлиста
+    LoadGeneratedPlaylistTracks {
+        playlist: GeneratedPlaylist,
+        play_now: bool,
+    },
     /// Воспроизвести список треков начиная с индекса start_index
     PlayTrackList {
         tracks: Vec<Track>,
@@ -53,6 +62,22 @@ pub enum PlayerCommand {
     ToggleLikeCurrentTrack,
     /// Скорректировать текущую громкость на дельту (например, +0.05 или -0.05)
     AdjustVolume(f32),
+    /// Добавить трек воспроизводиться следующим (в начало очереди)
+    EnqueueNext(Track),
+    /// Добавить трек в конец очереди
+    EnqueueLast(Track),
+    /// Удалить трек из очереди по индексу
+    RemoveFromQueue(usize),
+    /// Очистить очередь воспроизведения
+    ClearQueue,
+    /// Воспроизвести конкретный трек из очереди по индексу
+    PlayQueueIndex(usize),
+    /// Воспроизвести трек из истории по индексу
+    PlayHistoryIndex(usize),
+    /// Очистить историю прослушивания
+    ClearHistory,
+    /// Запросить актуальное состояние очереди и истории
+    GetQueueState,
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -95,6 +120,16 @@ pub enum PlayerEvent {
     ArtistDetailsLoaded(ArtistBriefInfo),
     /// Результаты поиска загружены
     SearchResultsLoaded(SearchResult),
+    /// Чарт загружен
+    ChartLoaded(Playlist),
+    /// Персональные умные плейлисты дня загружены
+    PersonalPlaylistsLoaded(Vec<GeneratedPlaylist>),
+    /// Треки сгенерированного плейлиста загружены
+    GeneratedPlaylistTracksLoaded {
+        playlist: GeneratedPlaylist,
+        tracks: Vec<Track>,
+        play_now: bool,
+    },
     /// Изменен статус лайка трека
     LikeStatusChanged {
         track: Track,
@@ -114,6 +149,11 @@ pub enum PlayerEvent {
     VolumeChanged(f32),
     /// Текстовый статус для отображения в UI
     StatusChanged(String),
+    /// Обновлено состояние очереди и истории воспроизведения
+    QueueStateUpdated {
+        queue: Vec<Track>,
+        history: Vec<Track>,
+    },
     /// Ошибка при воспроизведении или загрузке
     Error(String),
 }
@@ -495,6 +535,96 @@ impl PlayerService {
                     });
                 }
             }
+            PlayerCommand::LoadChart { region } => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(
+                            "Загрузка чарта...".to_string(),
+                        ));
+                        let region_ref = region.as_deref();
+                        match api_clone.get_chart(region_ref).await {
+                            Ok(playlist) => {
+                                let count = playlist.tracks.len();
+                                let _ = event_tx.send(PlayerEvent::ChartLoaded(playlist));
+                                let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                    "Загружен чарт ({} треков)",
+                                    count
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!(
+                                    "Ошибка загрузки чарта: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::LoadPersonalPlaylists => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(
+                            "Загрузка подборок дня...".to_string(),
+                        ));
+                        match api_clone.get_personal_playlists().await {
+                            Ok(playlists) => {
+                                let count = playlists.len();
+                                let _ = event_tx.send(PlayerEvent::PersonalPlaylistsLoaded(playlists));
+                                let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                    "Загружено {} подборок дня",
+                                    count
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!(
+                                    "Ошибка загрузки подборок дня: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::LoadGeneratedPlaylistTracks { playlist, play_now } => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        let title = playlist.data.title.clone();
+                        let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                            "Загрузка подборки «{title}»..."
+                        )));
+                        match api_clone.get_generated_playlist_tracks(&playlist).await {
+                            Ok(tracks) => {
+                                let count = tracks.len();
+                                if play_now && !tracks.is_empty() {
+                                    let _ = self_cmd_tx.send(PlayerCommand::PlayTrackList {
+                                        tracks: tracks.clone(),
+                                        start_index: 0,
+                                    });
+                                }
+                                let _ = event_tx.send(PlayerEvent::GeneratedPlaylistTracksLoaded {
+                                    playlist,
+                                    tracks,
+                                    play_now,
+                                });
+                                let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
+                                    "Загружена подборка «{title}» ({count} треков)"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!(
+                                    "Ошибка загрузки подборки «{title}»: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
             PlayerCommand::PlayTrackList { tracks, start_index } => {
                 if start_index < tracks.len() {
                     self.playback_mode = PlaybackMode::Collection;
@@ -563,6 +693,70 @@ impl PlayerService {
                     let _ = self.self_cmd_tx.send(PlayerCommand::ToggleLike(track));
                 }
             }
+            PlayerCommand::EnqueueNext(track) => {
+                let title = track.title.clone();
+                self.queue.push_front(track);
+                self.trigger_preload_next();
+                self.broadcast_queue_state();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
+                    "«{title}» будет воспроизведен следующим"
+                )));
+            }
+            PlayerCommand::EnqueueLast(track) => {
+                let title = track.title.clone();
+                self.queue.push_back(track);
+                self.broadcast_queue_state();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
+                    "«{title}» добавлен в конец очереди"
+                )));
+            }
+            PlayerCommand::RemoveFromQueue(idx) => {
+                if idx < self.queue.len() {
+                    let removed = self.queue.remove(idx);
+                    if let Some(t) = removed {
+                        let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
+                            "«{}» удален из очереди",
+                            t.title
+                        )));
+                    }
+                    if idx == 0 {
+                        self.trigger_preload_next();
+                    }
+                    self.broadcast_queue_state();
+                }
+            }
+            PlayerCommand::ClearQueue => {
+                self.queue.clear();
+                if let Some(abort) = self.preload_abort.take() {
+                    abort.abort();
+                }
+                self.broadcast_queue_state();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(
+                    "Очередь воспроизведения очищена".to_string(),
+                ));
+            }
+            PlayerCommand::PlayQueueIndex(idx) => {
+                if idx < self.queue.len() {
+                    let track = self.queue.remove(idx).unwrap();
+                    self.play_track_directly(track).await;
+                }
+            }
+            PlayerCommand::PlayHistoryIndex(idx) => {
+                if idx < self.history.len() {
+                    let track = self.history.remove(idx);
+                    self.play_track_directly(track).await;
+                }
+            }
+            PlayerCommand::ClearHistory => {
+                self.history.clear();
+                self.broadcast_queue_state();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(
+                    "История прослушивания очищена".to_string(),
+                ));
+            }
+            PlayerCommand::GetQueueState => {
+                self.broadcast_queue_state();
+            }
             PlayerCommand::InternalPreloaded { track_id, bytes } => {
                 self.cache_track_bytes(track_id, bytes);
                 self.preload_abort = None;
@@ -574,6 +768,13 @@ impl PlayerService {
                 self.cached_liked_tracks = Some(tracks);
             }
         }
+    }
+
+    fn broadcast_queue_state(&self) {
+        let _ = self.event_tx.send(PlayerEvent::QueueStateUpdated {
+            queue: self.queue.iter().cloned().collect(),
+            history: self.history.clone(),
+        });
     }
 
     fn cache_track_bytes(&mut self, track_id: String, bytes: Vec<u8>) {
@@ -621,6 +822,7 @@ impl PlayerService {
                         self.queue.push_back(track);
                     }
                 }
+                self.broadcast_queue_state();
                 let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
                     "В очереди «{station_title}»: {} треков",
                     self.queue.len()
@@ -691,8 +893,12 @@ impl PlayerService {
         if let Some(prev) = self.current_track.replace(track.clone()) {
             if prev.id_string() != track_id {
                 self.history.push(prev);
+                if self.history.len() > 100 {
+                    self.history.remove(0);
+                }
             }
         }
+        self.broadcast_queue_state();
         self.played_seconds = 0.0;
 
         let dur = if track.duration_ms > 0 {
@@ -974,3 +1180,76 @@ pub fn current_iso_timestamp() -> String {
     let (year, month, day) = civil_from_days(days as i64);
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::api::models::Track;
+
+    fn make_test_track(id: u64, title: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: title.to_string(),
+            cover_uri: None,
+            artists: Vec::new(),
+            albums: Vec::new(),
+            duration_ms: 180000,
+            chart: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queue_enqueue_and_remove() {
+        let (audio_tx, _) = std::sync::mpsc::channel();
+        let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5);
+
+        let t1 = make_test_track(1, "Трек 1");
+        let t2 = make_test_track(2, "Трек 2");
+        let t3 = make_test_track(3, "Трек 3");
+
+        // Добавляем трек в конец очереди
+        let _ = cmd_tx.send(PlayerCommand::EnqueueLast(t1.clone()));
+        // Добавляем трек следующим
+        let _ = cmd_tx.send(PlayerCommand::EnqueueNext(t2.clone()));
+        let _ = cmd_tx.send(PlayerCommand::EnqueueLast(t3.clone()));
+
+        // Ждем событие QueueStateUpdated
+        let mut final_queue = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+            if let PlayerEvent::QueueStateUpdated { queue, .. } = event {
+                final_queue = queue;
+                if final_queue.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(final_queue.len(), 3);
+        assert_eq!(final_queue[0].title, "Трек 2"); // EnqueueNext поставил в начало
+        assert_eq!(final_queue[1].title, "Трек 1");
+        assert_eq!(final_queue[2].title, "Трек 3");
+
+        // Удаляем средний трек (индекс 1)
+        let _ = cmd_tx.send(PlayerCommand::RemoveFromQueue(1));
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+            if let PlayerEvent::QueueStateUpdated { queue, .. } = event {
+                if queue.len() == 2 {
+                    assert_eq!(queue[0].title, "Трек 2");
+                    assert_eq!(queue[1].title, "Трек 3");
+                    break;
+                }
+            }
+        }
+
+        // Очищаем очередь
+        let _ = cmd_tx.send(PlayerCommand::ClearQueue);
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+            if let PlayerEvent::QueueStateUpdated { queue, .. } = event {
+                if queue.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
