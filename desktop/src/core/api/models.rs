@@ -239,6 +239,25 @@ impl Playlist {
         None
     }
 
+    pub fn contains_track(&self, track_id: u64) -> bool {
+        self.tracks.iter().any(|item| item.track_id_u64() == Some(track_id))
+    }
+
+    pub fn track_position(&self, track_id: u64) -> Option<usize> {
+        self.tracks.iter().position(|item| item.track_id_u64() == Some(track_id))
+    }
+
+    /// Возвращает все позиции трека в плейлисте (в порядке убывания индексов для безопасного удаления)
+    pub fn track_positions_descending(&self, track_id: u64) -> Vec<usize> {
+        let mut positions: Vec<usize> = self.tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| if item.track_id_u64() == Some(track_id) { Some(idx) } else { None })
+            .collect();
+        positions.reverse(); // сортируем от большего к меньшему
+        positions
+    }
+
     pub fn into_tracks(self) -> Vec<Track> {
         self.tracks
             .into_iter()
@@ -469,6 +488,21 @@ pub struct PlaylistItem {
     #[serde(rename = "originalIndex")]
     pub original_index: Option<u32>,
     pub chart: Option<ChartInfo>,
+}
+
+impl PlaylistItem {
+    pub fn track_id_u64(&self) -> Option<u64> {
+        if let Some(track) = &self.track {
+            if let Some(id) = track.id_u64() {
+                return Some(id);
+            }
+        }
+        match &self.id {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]

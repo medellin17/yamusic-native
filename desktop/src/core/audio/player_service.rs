@@ -91,6 +91,11 @@ pub enum PlayerCommand {
         track_id: u64,
         album_id: Option<u64>,
     },
+    /// Удалить трек из плейлиста по kind и track_id
+    RemoveTrackFromPlaylist {
+        kind: u64,
+        track_id: u64,
+    },
     /// Загрузить список сохраненных (лайкнутых) исполнителей пользователя
     LoadLikedArtists,
     /// Переключить режим случайного воспроизведения (Shuffle)
@@ -175,6 +180,11 @@ pub enum PlayerEvent {
     PlaylistCreated(Playlist),
     /// Трек успешно добавлен в пользовательский плейлист
     TrackAddedToPlaylist {
+        kind: u64,
+        track_id: u64,
+    },
+    /// Трек удален из плейлиста
+    TrackRemovedFromPlaylist {
         kind: u64,
         track_id: u64,
     },
@@ -525,8 +535,27 @@ impl PlayerService {
                             let uid = status.account.uid;
                             match api_clone.get_user_playlists(uid).await {
                                 Ok(playlists) => {
-                                    let count = playlists.len();
-                                    let _ = event_tx.send(PlayerEvent::UserPlaylistsLoaded(playlists));
+                                    // Обогащаем плейлисты треками параллельно для мгновенной проверки (in_pl)
+                                    let mut set = tokio::task::JoinSet::new();
+                                    for (idx, pl) in playlists.into_iter().enumerate() {
+                                        let api = api_clone.clone();
+                                        set.spawn(async move {
+                                            match api.get_playlist_by_kind(uid, pl.kind_id()).await {
+                                                Ok(full) => (idx, full),
+                                                Err(_) => (idx, pl),
+                                            }
+                                        });
+                                    }
+                                    let mut full_playlists = Vec::new();
+                                    while let Some(res) = set.join_next().await {
+                                        if let Ok(item) = res {
+                                            full_playlists.push(item);
+                                        }
+                                    }
+                                    full_playlists.sort_by_key(|(idx, _)| *idx);
+                                    let full_playlists: Vec<crate::core::api::Playlist> = full_playlists.into_iter().map(|(_, pl)| pl).collect();
+                                    let count = full_playlists.len();
+                                    let _ = event_tx.send(PlayerEvent::UserPlaylistsLoaded(full_playlists));
                                     let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
                                         "Загружено {} плейлистов",
                                         count
@@ -990,7 +1019,7 @@ impl PlayerService {
                             match api_clone.get_playlist_by_kind(uid, kind).await {
                                 Ok(pl) => {
                                     let rev = pl.revision.unwrap_or(0);
-                                    let at = pl.track_count as usize;
+                                    let at = 0;
                                     match api_clone.add_track_to_playlist(uid, kind, rev, at, track_id, album_id).await {
                                         Ok(updated_pl) => {
                                             let title = updated_pl.title.clone();
@@ -999,11 +1028,49 @@ impl PlayerService {
                                             let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Трек добавлен в «{title}»")));
                                         }
                                         Err(e) => {
+                                            eprintln!("[PlayerService] Ошибка добавления трека в плейлист: {e:?}");
                                             let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка добавления трека в плейлист: {e}")));
                                         }
                                     }
                                 }
                                 Err(e) => {
+                                    eprintln!("[PlayerService] Ошибка получения плейлиста: {e:?}");
+                                    let _ = event_tx.send(PlayerEvent::Error(format!("Не удалось получить плейлист: {e}")));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::RemoveTrackFromPlaylist { kind, track_id } => {
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            match api_clone.get_playlist_by_kind(uid, kind).await {
+                                Ok(pl) => {
+                                    let rev = pl.revision.unwrap_or(0);
+                                    let positions = pl.track_positions_descending(track_id);
+                                    if !positions.is_empty() {
+                                        match api_clone.remove_track_positions_from_playlist(uid, kind, rev, &positions).await {
+                                            Ok(updated_pl) => {
+                                                let title = updated_pl.title.clone();
+                                                let _ = event_tx.send(PlayerEvent::TrackRemovedFromPlaylist { kind, track_id });
+                                                let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                                                let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Трек удален из «{title}»")));
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[PlayerService] Ошибка удаления трека из плейлиста: {e:?}");
+                                                let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка удаления трека из плейлиста: {e}")));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[PlayerService] Ошибка получения плейлиста: {e:?}");
                                     let _ = event_tx.send(PlayerEvent::Error(format!("Не удалось получить плейлист: {e}")));
                                 }
                             }

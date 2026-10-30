@@ -51,10 +51,10 @@
 
 - **Базовый seed:** `user:onyourwave`
 - **Инициализация сессии:** `POST /rotor/session/new`
-  - Полезная нагрузка: `{ seeds: ["user:onyourwave"], includeTracksInResponse: true }`
+   - Полезная нагрузка: `{ seeds: ["user:onyourwave"], includeTracksInResponse: true }`
 - **Получение треков в сессии:** `POST /rotor/session/{radioSessionId}/tracks`
 - **Обратная связь (Feedback):** `POST /rotor/session/{radioSessionId}/feedback/`
-  - Типы событий: `trackStarted`, `trackFinished`, `skip`, `radioStarted`.
+   - Типы событий: `trackStarted`, `trackFinished`, `skip`, `radioStarted`.
 
 ---
 
@@ -103,6 +103,38 @@
    - Шаблон размера: `%%` заменяется на `{size}x{size}` (например, `200x200`).
    - Форматы: одиночная обложка (`cover.uri`), мозаика из 4 треков (`cover.itemsUri`), либо соц-обложка (`ogImage`).
 
+4. **Создание плейлиста:**
+   - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/create`
+   - Форма: `title={название}&visibility=public`
+   - Ответ: Созданный объект `Playlist` (`revision: 1`, уникальный `kind`).
+
+5. **Удаление плейлиста:**
+   - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/{kind}/delete`
+   - Форма: пустая (требуется OAuth авторизация).
+
+6. **Модификация состава плейлиста (Change Diff API):**
+   - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/{kind}/change`
+   - Форма: `revision={rev}&diff={json_operations}`
+   - **Добавление трека:**
+     ```json
+     [
+       {
+         "op": "insert",
+         "at": 0,
+         "tracks": [{ "id": 147742115, "albumId": 40455540 }]
+       }
+     ]
+     ```
+     *Инвариант:* поле альбома сериализуется строго как `"albumId"` (camelCase). Позиция `at: 0` вставляет трек на первое место вверху списка (в начало), как в официальном клиенте.
+   - **Удаление трека (включая пакетное удаление всех дубликатов):**
+     ```json
+     [
+       { "op": "delete", "from": 84, "to": 85 },
+       { "op": "delete", "from": 79, "to": 80 }
+     ]
+     ```
+     *Инвариант:* при удалении нескольких позиций (дубликатов) diff-операции должны следовать строго в порядке убывания индексов (`from` от большего к меньшему). Это гарантирует, что удаление элемента с большим индексом не смещает позиции предшествующих элементов, и все копии трека удаляются с сервера за 1 сетевой запрос.
+
 ---
 
 ## 8. Альбомы и дискография исполнителей (Albums & Artists API)
@@ -119,5 +151,3 @@
 3. **Полный каталог треков исполнителя:**
    - Эндпоинт: `GET https://api.music.yandex.net/artists/{artist_id}/tracks?page=0&page-size=150`
    - Ответ: Объект `ArtistTracksPage` с пагинатором `pager` и массивом всех треков артиста `tracks: Vec<Track>`. Запрашивается параллельно (`tokio::join!`) с `brief-info` при открытии карточки исполнителя.
-
-

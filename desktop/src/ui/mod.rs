@@ -239,6 +239,9 @@ pub struct DesktopApp {
     // Активный раздел
     active_tab: Tab,
     status_text: String,
+    menu_was_open: bool,
+    suppress_row_clicks: bool,
+    suppress_row_frames: u8,
 
     // Режим autoscroll при клике колесиком мыши (MMB)
     autoscroll: Option<AutoScrollState>,
@@ -584,6 +587,9 @@ impl DesktopApp {
             yandex_icon_texture: None,
             active_tab: Tab::MyWave,
             status_text: "Синхронизация библиотеки...".to_string(),
+            menu_was_open: false,
+            suppress_row_clicks: false,
+            suppress_row_frames: 0,
             autoscroll: None,
             content_scroll_id: None,
             queue_scroll_id: None,
@@ -967,19 +973,26 @@ impl DesktopApp {
         track: &Track,
         is_liked: bool,
         extra_remove_queue: Option<usize>,
+        playlist_kind_context: Option<u64>,
     ) -> (bool, Option<u64>, Option<usize>) {
         let mut like_clicked = false;
         let mut open_album = None;
         let mut remove_queue_idx = None;
 
         let ctx_track = track.clone();
+        let track_u64 = ctx_track.id_u64();
         if self.user_playlists.is_empty() && !self.is_loading_playlists {
             self.is_loading_playlists = true;
             let _ = self.player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
         }
-        let user_pls: Vec<(u64, String)> = self.user_playlists.iter().map(|p| (p.kind_id(), p.title.clone())).collect();
 
-        ui.set_min_width(190.0);
+        // Подготавливаем список плейлистов со статусом наличия трека
+        let user_pls_info: Vec<(u64, String, bool)> = self.user_playlists.iter().map(|p| {
+            let in_pl = track_u64.map(|id| p.contains_track(id)).unwrap_or(false);
+            (p.kind_id(), p.title.clone(), in_pl)
+        }).collect();
+
+        ui.set_min_width(200.0);
         if ui.button("▶  Играть следующим").clicked() {
             let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueNext(ctx_track.clone()));
             ui.close_menu();
@@ -989,25 +1002,84 @@ impl DesktopApp {
             ui.close_menu();
         }
 
-        ui.menu_button("📁  Добавить в плейлист ▶", |ui| {
-            ui.set_min_width(190.0);
-            if ui.button("✨  Создать новый плейлист...").clicked() {
+        ui.menu_button("📁  Плейлисты ▶", |ui| {
+            ui.set_min_width(220.0);
+            let create_resp = ui.button("✨  Создать новый плейлист...");
+            if create_resp.clicked() {
                 self.pending_add_to_playlist_track = Some(ctx_track.clone());
                 self.create_playlist_dialog_open = true;
                 self.request_create_playlist_focus = true;
                 ui.close_menu();
             }
-            if !user_pls.is_empty() {
+            if !user_pls_info.is_empty() {
                 ui.separator();
-                for (kind, title) in &user_pls {
-                    if ui.button(format!("🎵  {title}")).clicked() {
-                        if let Some(track_id) = ctx_track.id_u64() {
-                            let album_id = ctx_track.albums.first().and_then(|a| a.id_u64());
-                            let _ = self.player_cmd_tx.send(PlayerCommand::AddTrackToPlaylist {
-                                kind: *kind,
-                                track_id,
-                                album_id,
-                            });
+                for (kind, title, in_pl) in &user_pls_info {
+                    let label = if *in_pl {
+                        format!("✓  {title} (добавлен)")
+                    } else {
+                        format!("➕  {title}")
+                    };
+                    let text_color = if *in_pl {
+                        Color32::from_rgb(255, 204, 0)
+                    } else {
+                        Color32::WHITE
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(label).color(text_color));
+                    let btn_resp = ui.add(btn);
+                    if btn_resp.clicked() || (btn_resp.hovered() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))) {
+                        self.suppress_row_frames = 10;
+                        self.suppress_row_clicks = true;
+                        if let Some(track_id) = track_u64 {
+                            if *in_pl {
+                                // Оптимистично удаляем из локального списка сразу
+                                if let Some(pl) = self.user_playlists.iter_mut().find(|p| p.kind_id() == *kind) {
+                                    pl.tracks.retain(|item| item.track_id_u64() != Some(track_id));
+                                    pl.track_count = pl.tracks.len() as u32;
+                                }
+                                if let Some((pl, tracks)) = &mut self.selected_playlist {
+                                    if pl.kind_id() == *kind {
+                                        tracks.retain(|t| t.id_u64() != Some(track_id));
+                                        pl.track_count = tracks.len() as u32;
+                                    }
+                                }
+                                self.status_text = format!("Удаление трека из «{title}»...");
+                                let _ = self.player_cmd_tx.send(PlayerCommand::RemoveTrackFromPlaylist {
+                                    kind: *kind,
+                                    track_id,
+                                });
+                            } else {
+                                // Оптимистично добавляем в локальный список сразу
+                                if let Some(pl) = self.user_playlists.iter_mut().find(|p| p.kind_id() == *kind) {
+                                    if !pl.contains_track(track_id) {
+                                        pl.tracks.insert(0, crate::core::api::PlaylistItem {
+                                            id: serde_json::Value::Number(serde_json::Number::from(track_id)),
+                                            track: Some(ctx_track.clone()),
+                                            timestamp: None,
+                                            recent: None,
+                                            original_index: None,
+                                            chart: None,
+                                        });
+                                        pl.track_count = pl.tracks.len() as u32;
+                                    }
+                                }
+                                if let Some((pl, tracks)) = &mut self.selected_playlist {
+                                    if pl.kind_id() == *kind {
+                                        if !tracks.iter().any(|t| t.id_u64() == Some(track_id)) {
+                                            tracks.insert(0, ctx_track.clone());
+                                            pl.track_count = tracks.len() as u32;
+                                        }
+                                    }
+                                }
+                                self.status_text = format!("Добавление трека в «{title}»...");
+                                let album_id = ctx_track.albums.first().and_then(|a| a.id_u64());
+                                let _ = self.player_cmd_tx.send(PlayerCommand::AddTrackToPlaylist {
+                                    kind: *kind,
+                                    track_id,
+                                    album_id,
+                                });
+                            }
+                        } else {
+                            eprintln!("Ошибка: идентификатор трека не определен");
                         }
                         ui.close_menu();
                     }
@@ -1021,6 +1093,29 @@ impl DesktopApp {
                 );
             }
         });
+
+        // Если открыт конкретный плейлист — добавляем быструю кнопку удаления трека из текущего плейлиста
+        if let Some(cur_pl_kind) = playlist_kind_context {
+            if let Some(track_id) = track_u64 {
+                if ui.button("🗑  Удалить из этого плейлиста").clicked() {
+                    if let Some(pl) = self.user_playlists.iter_mut().find(|p| p.kind_id() == cur_pl_kind) {
+                        pl.tracks.retain(|item| item.track_id_u64() != Some(track_id));
+                        pl.track_count = pl.tracks.len() as u32;
+                    }
+                    if let Some((pl, tracks)) = &mut self.selected_playlist {
+                        if pl.kind_id() == cur_pl_kind {
+                            tracks.retain(|t| t.id_u64() != Some(track_id));
+                            pl.track_count = tracks.len() as u32;
+                        }
+                    }
+                    let _ = self.player_cmd_tx.send(PlayerCommand::RemoveTrackFromPlaylist {
+                        kind: cur_pl_kind,
+                        track_id,
+                    });
+                    ui.close_menu();
+                }
+            }
+        }
 
         ui.separator();
         let like_label = if is_liked { "💔  Удалить из «Мне нравится»" } else { "❤️  Добавить в «Мне нравится»" };
@@ -1056,6 +1151,7 @@ impl DesktopApp {
         show_album_col: bool,
         title_w: f32,
         artist_w: f32,
+        playlist_kind_context: Option<u64>,
     ) -> (bool, bool, Option<u64>, Option<u64>) {
         let mut play_clicked = false;
         let mut like_clicked = false;
@@ -1250,7 +1346,7 @@ impl DesktopApp {
 
             // Контекстное меню ПКМ по строке трека
             resp.response.context_menu(|ui| {
-                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None);
+                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None, playlist_kind_context);
                 if lc {
                     like_clicked = true;
                 }
@@ -1260,13 +1356,10 @@ impl DesktopApp {
             });
 
             // Клик по свободному месту строки (вне кнопок лайка/артиста/альбома) также запускает трек
-            let bg_clicked = !sub_clicked
-                && !sub_hovered
-                && ui.rect_contains_pointer(resp.response.rect)
-                && ui.input(|inp| inp.pointer.button_clicked(egui::PointerButton::Primary))
-                && !ui.ctx().is_using_pointer();
+            let row_interact = resp.response.interact(Sense::click());
+            let bg_clicked = !sub_clicked && !sub_hovered && row_interact.clicked();
 
-            if !sub_clicked && (play_clicked || bg_clicked) {
+            if !self.suppress_row_clicks && !sub_clicked && (play_clicked || bg_clicked) {
                 play_clicked = true;
             }
         });
@@ -1521,7 +1614,7 @@ impl DesktopApp {
 
             // Контекстное меню ПКМ по строке трека чарта
             resp.response.context_menu(|ui| {
-                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None);
+                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None, None);
                 if lc {
                     like_clicked = true;
                 }
@@ -1531,13 +1624,10 @@ impl DesktopApp {
             });
 
             // Клик по всей строке
-            let bg_clicked = !sub_clicked
-                && !sub_hovered
-                && ui.rect_contains_pointer(resp.response.rect)
-                && ui.input(|inp| inp.pointer.button_clicked(egui::PointerButton::Primary))
-                && !ui.ctx().is_using_pointer();
+            let row_interact = resp.response.interact(Sense::click());
+            let bg_clicked = !sub_clicked && !sub_hovered && row_interact.clicked();
 
-            if !sub_clicked && (play_clicked || bg_clicked) {
+            if !self.suppress_row_clicks && !sub_clicked && (play_clicked || bg_clicked) {
                 play_clicked = true;
             }
         });
@@ -1556,6 +1646,14 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let menu_open_at_start = ctx.is_context_menu_open();
+        if menu_open_at_start {
+            self.suppress_row_frames = 5;
+        } else if self.suppress_row_frames > 0 {
+            self.suppress_row_frames -= 1;
+        }
+        self.suppress_row_clicks = menu_open_at_start || self.menu_was_open || (self.suppress_row_frames > 0);
+        self.menu_was_open = menu_open_at_start;
         // Инициализация Windows SMTC и системного трея при первом появлении окна
         #[cfg(target_os = "windows")]
         if self.smtc.is_none() || self.tray.is_none() {
@@ -1762,8 +1860,41 @@ impl eframe::App for DesktopApp {
                         }
                     }
                 }
-                PlayerEvent::TrackAddedToPlaylist { .. } => {
+                PlayerEvent::TrackAddedToPlaylist { kind, track_id } => {
                     self.status_text = "Трек добавлен в плейлист".to_string();
+                    if let Some((pl, _tracks)) = &mut self.selected_playlist {
+                        if pl.kind_id() == kind {
+                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                        }
+                    }
+                    // Обновляем список треков в локальном кэше плейлистов
+                    if let Some(pl) = self.user_playlists.iter_mut().find(|p| p.kind_id() == kind) {
+                        if !pl.contains_track(track_id) {
+                            pl.tracks.insert(0, crate::core::api::PlaylistItem {
+                                id: serde_json::Value::Number(serde_json::Number::from(track_id)),
+                                track: None,
+                                timestamp: None,
+                                recent: None,
+                                original_index: None,
+                                chart: None,
+                            });
+                            pl.track_count = pl.tracks.len() as u32;
+                        }
+                    }
+                }
+                PlayerEvent::TrackRemovedFromPlaylist { kind, track_id } => {
+                    self.status_text = "Трек удален из плейлиста".to_string();
+                    if let Some((pl, tracks)) = &mut self.selected_playlist {
+                        if pl.kind_id() == kind {
+                            tracks.retain(|t| t.id_u64() != Some(track_id));
+                            pl.track_count = tracks.len() as u32;
+                        }
+                    }
+                    // Обновляем список треков в локальном кэше плейлистов
+                    if let Some(pl) = self.user_playlists.iter_mut().find(|p| p.kind_id() == kind) {
+                        pl.tracks.retain(|item| item.track_id_u64() != Some(track_id));
+                        pl.track_count = pl.tracks.len() as u32;
+                    }
                 }
                 PlayerEvent::LikedArtistsLoaded(artists) => {
                     self.liked_artists = artists;
@@ -2211,7 +2342,7 @@ impl eframe::App for DesktopApp {
                             let tr = track.clone();
                             let is_liked = self.liked_track_ids.contains(&tr.id_string());
                             cover_resp.context_menu(|ui| {
-                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None);
+                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                 if lc {
                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                 }
@@ -2246,7 +2377,7 @@ impl eframe::App for DesktopApp {
                                     let tr = track.clone();
                                     let is_liked = self.liked_track_ids.contains(&tr.id_string());
                                     title_resp.context_menu(|ui| {
-                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None);
+                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                         if lc {
                                             let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                         }
@@ -3225,7 +3356,7 @@ impl eframe::App for DesktopApp {
                                                 for i in row_range {
                                                     let track = &tracks[i];
                                                     let (p_click, l_click, alb, art) = self.render_track_row(
-                                                        ui, i, track, true, true, 240.0, 190.0,
+                                                        ui, i, track, true, true, 240.0, 190.0, None,
                                                     );
                                                     if p_click {
                                                         pl_play_idx = Some(i);
@@ -3646,7 +3777,7 @@ impl eframe::App for DesktopApp {
 
                                                 for (i, track) in tracks_block.results.iter().enumerate() {
                                                     let (play_clicked, like_clicked, clicked_alb, clicked_art) =
-                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0, None);
                                                     if like_clicked {
                                                         toggle_like_track = Some(track.clone());
                                                     }
@@ -4028,7 +4159,7 @@ impl eframe::App for DesktopApp {
                                                 for i in row_range {
                                                     let track = &tracks_snapshot[i];
                                                     let (p_click, l_click, alb, art) = self.render_track_row(
-                                                        ui, i, track, true, false, 240.0, 220.0,
+                                                        ui, i, track, true, false, 240.0, 220.0, None,
                                                     );
                                                     if p_click {
                                                         play_index = Some(i);
@@ -4180,8 +4311,9 @@ impl eframe::App for DesktopApp {
 
                                                     for i in row_range {
                                                         let track = &tracks[i];
+                                                        let cur_pl_kind = Some(pl.kind_id());
                                                         let (p_click, l_click, alb, art) = self.render_track_row(
-                                                            ui, i, track, true, false, 240.0, 220.0,
+                                                            ui, i, track, true, false, 240.0, 220.0, cur_pl_kind,
                                                         );
                                                         if p_click {
                                                             pl_play_idx = Some(i);
@@ -4895,7 +5027,7 @@ impl eframe::App for DesktopApp {
                                             for i in row_range {
                                                 let track = &tracks[i];
                                                 let (play_clicked, like_clicked, _, clicked_art) =
-                                                    self.render_track_row(ui, i, track, false, false, 280.0, 200.0);
+                                                    self.render_track_row(ui, i, track, false, false, 280.0, 200.0, None);
                                                 if like_clicked {
                                                     alb_toggle_like = Some(track.clone());
                                                 }
@@ -5171,7 +5303,7 @@ impl eframe::App for DesktopApp {
                                             for i in row_range {
                                                 let track = &info.all_tracks[i];
                                                 let (play_clicked, like_clicked, clicked_alb, clicked_art) =
-                                                    self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                    self.render_track_row(ui, i, track, true, true, 205.0, 165.0, None);
                                                 if like_clicked {
                                                     pop_toggle_like = Some(track.clone());
                                                 }
@@ -5229,7 +5361,7 @@ impl eframe::App for DesktopApp {
 
                                                 for (i, track) in info.popular_tracks.iter().take(10).enumerate() {
                                                     let (play_clicked, like_clicked, clicked_alb, clicked_art) =
-                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0);
+                                                        self.render_track_row(ui, i, track, true, true, 205.0, 165.0, None);
                                                     if like_clicked {
                                                         pop_toggle_like = Some(track.clone());
                                                     }
@@ -5500,6 +5632,10 @@ impl eframe::App for DesktopApp {
 
         // 5. Обработка и визуализация режима Auto-Scroll (скролл колесиком мыши)
         self.handle_autoscroll(ctx, central_panel_resp.response.rect);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        std::process::exit(0);
     }
 }
 
@@ -6090,7 +6226,7 @@ impl DesktopApp {
                                     }
 
                                     row_resp.response.context_menu(|ui| {
-                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None);
+                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                         if lc {
                                             let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                         }
@@ -6338,7 +6474,7 @@ impl DesktopApp {
                                             }
 
                                             row_resp.response.context_menu(|ui| {
-                                                let (lc, oa, rq) = self.render_track_context_menu(ui, &tr, is_liked, Some(idx));
+                                                let (lc, oa, rq) = self.render_track_context_menu(ui, &tr, is_liked, Some(idx), None);
                                                 if lc {
                                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                                 }
@@ -6506,7 +6642,7 @@ impl DesktopApp {
                                             }
 
                                             row_resp.response.context_menu(|ui| {
-                                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None);
+                                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                                 if lc {
                                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                                 }

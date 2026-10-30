@@ -502,6 +502,42 @@ impl YandexApiClient {
         self.add_tracks_to_playlist(uid, kind, revision, at, vec![item]).await
     }
 
+    /// Удаляет один трек из плейлиста по его порядковому номеру (позиции 0..N)
+    pub async fn remove_track_from_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        position: usize,
+    ) -> Result<Playlist, ApiError> {
+        let diff = vec![PlaylistDiffOperation::Delete {
+            from: position,
+            to: position + 1,
+        }];
+        self.change_playlist(uid, kind, revision, &diff).await
+    }
+
+    /// Удаляет все копии трека по списку позиций (позиции должны быть отсортированы по убыванию)
+    pub async fn remove_track_positions_from_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        positions_descending: &[usize],
+    ) -> Result<Playlist, ApiError> {
+        if positions_descending.is_empty() {
+            return self.get_playlist_by_kind(uid, kind).await;
+        }
+        let diff: Vec<PlaylistDiffOperation> = positions_descending
+            .iter()
+            .map(|&pos| PlaylistDiffOperation::Delete {
+                from: pos,
+                to: pos + 1,
+            })
+            .collect();
+        self.change_playlist(uid, kind, revision, &diff).await
+    }
+
     /// Удаляет пользовательский плейлист
     /// POST /users/{uid}/playlists/{kind}/delete
     pub async fn delete_playlist(&self, uid: u64, kind: u64) -> Result<(), ApiError> {
@@ -828,6 +864,110 @@ mod tests {
         assert!(json.contains(r#""op":"insert""#));
         assert!(json.contains(r#""albumId":67890"#));
         assert!(json.contains(r#""op":"delete""#));
+    }
+
+    #[tokio::test]
+    async fn test_live_add_remove_track_cycle() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+
+            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            if let Some(test_pl) = pls.first() {
+                let kind = test_pl.kind_id();
+                let full_pl = client.get_playlist_by_kind(uid, kind).await.expect("get_playlist_by_kind");
+                let rev = full_pl.revision.unwrap_or(0);
+                let at = 0;
+                
+                // Берем реальный существующий трек из любимых
+                let liked = client.get_liked_tracks(uid).await.expect("get_liked_tracks");
+                let test_track = liked.first().unwrap().clone();
+                let test_track_id = test_track.id_u64().unwrap();
+                let test_album_id = test_track.albums.first().and_then(|a| a.id_u64());
+
+                println!("Testing add_track_to_playlist uid={uid}, kind={kind}, rev={rev}, at={at}, track_id={test_track_id}, album_id={test_album_id:?}...");
+                let add_res = client.add_track_to_playlist(uid, kind, rev, at, test_track_id, test_album_id).await;
+                println!("Add result: {:?}", add_res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                assert!(add_res.is_ok(), "Add failed: {:?}", add_res.err());
+
+                // Запрашиваем плейлист с сервера снова!
+                let re_fetched = client.get_playlist_by_kind(uid, kind).await.expect("re-fetch playlist");
+                let found_pos = re_fetched.track_position(test_track_id);
+                println!("Found added track at pos: {:?}", found_pos);
+                assert!(found_pos.is_some(), "Track was not found in re-fetched playlist!");
+
+                let new_rev = re_fetched.revision.unwrap_or(rev + 1);
+                let pos = found_pos.unwrap();
+                let rem_res = client.remove_track_from_playlist(uid, kind, new_rev, pos).await;
+                println!("Remove result: {:?}", rem_res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                assert!(rem_res.is_ok(), "Remove failed: {:?}", rem_res.err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_inspect_user_playlists() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+
+            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            println!("USER PLAYLISTS COUNT: {}", pls.len());
+            for p in &pls {
+                let full = client.get_playlist_by_kind(uid, p.kind_id()).await.expect("get_playlist_by_kind");
+                println!("=== PLAYLIST '{}' (kind={}) ===", full.title, p.kind_id());
+                println!("Total tracks in full: {}", full.tracks.len());
+
+                use std::collections::HashMap;
+                let mut counts: HashMap<u64, (usize, String)> = HashMap::new();
+                for item in &full.tracks {
+                    if let Some(id) = item.track_id_u64() {
+                        let title = item.track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Unknown".to_string());
+                        counts.entry(id).or_insert((0, title)).0 += 1;
+                    }
+                }
+                let dups: Vec<_> = counts.iter().filter(|(_, (c, _))| *c > 1).collect();
+                println!("Duplicates count: {}", dups.len());
+                for (id, (c, title)) in dups {
+                    println!("  DUPLICATE: track_id={id} ('{title}'): {c} copies!");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_dedup_playlists() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+
+            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            for p in &pls {
+                let full = client.get_playlist_by_kind(uid, p.kind_id()).await.expect("get_playlist_by_kind");
+                let mut seen = std::collections::HashSet::new();
+                let mut dup_positions = Vec::new();
+                for (idx, item) in full.tracks.iter().enumerate() {
+                    if let Some(id) = item.track_id_u64() {
+                        if !seen.insert(id) {
+                            dup_positions.push(idx);
+                        }
+                    }
+                }
+                if !dup_positions.is_empty() {
+                    dup_positions.reverse(); // от больших индексов к меньшим
+                    println!("Deduplicating playlist '{}' (kind={}): removing {} duplicate positions: {:?}", full.title, p.kind_id(), dup_positions.len(), dup_positions);
+                    let rev = full.revision.unwrap_or(0);
+                    let res = client.remove_track_positions_from_playlist(uid, p.kind_id(), rev, &dup_positions).await;
+                    println!("Dedup result for '{}': {:?}", full.title, res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                    assert!(res.is_ok(), "Dedup failed: {:?}", res.err());
+                } else {
+                    println!("Playlist '{}' (kind={}) has no duplicates.", full.title, p.kind_id());
+                }
+            }
+        }
     }
 
     #[tokio::test]
