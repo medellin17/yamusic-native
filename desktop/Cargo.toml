@@ -19,7 +19,7 @@ quick-xml = { version = "0.36", features = ["serialize"] }
 thiserror = "2.0"
 
 # Аудио движок (WASAPI на Windows + Pure-Rust Symphonia декодеры)
-rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-wav"] }
 
 # Windows SMTC (System Media Transport Controls)
 souvlaki = { version = "0.8.3", default-features = false }

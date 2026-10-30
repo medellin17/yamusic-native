@@ -1685,6 +1685,9 @@ impl PlayerService {
                 self.volume = v;
                 let _ = self.event_tx.send(PlayerEvent::VolumeChanged(v));
             }
+            AudioEvent::DeviceChanged(dev) => {
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!("Аудиовывод: {dev}")));
+            }
             AudioEvent::Error(err) => {
                 let _ = self.event_tx.send(PlayerEvent::Error(err));
             }

@@ -103,6 +103,15 @@ pub struct ProgressiveStreamReader {
     cursor: u64,
 }
 
+impl Clone for ProgressiveStreamReader {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            cursor: 0,
+        }
+    }
+}
+
 impl Read for ProgressiveStreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
