@@ -298,11 +298,12 @@ impl YandexApiClient {
     pub async fn get_stream_url(&self, track_id: &str) -> Result<String, ApiError> {
         let items = self.get_download_info(track_id).await?;
         
-        // Предпочитаем MP3 с максимальным битрейтом (320 или 192 kbps)
+        // Выбираем аудиопоток с максимальным битрейтом (320 kbps > 192 kbps > 128 kbps), отдавая приоритет MP3
         let best_item = items
             .iter()
-            .find(|i| i.codec == "mp3")
-            .or_else(|| items.first())
+            .filter(|i| i.codec == "mp3")
+            .max_by_key(|i| i.bitrate_in_kbps)
+            .or_else(|| items.iter().max_by_key(|i| i.bitrate_in_kbps))
             .ok_or_else(|| ApiError::Format("Download info list is empty".to_string()))?;
 
         // Запрашиваем XML метаданные стрима
@@ -983,6 +984,25 @@ mod tests {
             println!("LIVE LIKED ARTISTS COUNT: {}", artists.len());
             for art in artists.iter().take(5) {
                 println!(" - [{}] {} (likes: {:?})", art.id_string(), art.name, art.likes_count);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_download_info_bitrates() {
+        if let Some(auth) = crate::core::auth::storage::load_saved_token() {
+            let client = YandexApiClient::new(auth.token.clone());
+            let status = client.get_account_status().await.expect("account status");
+            let uid = status.account.uid;
+
+            let liked = client.get_liked_tracks(uid).await.expect("liked tracks");
+            for track in liked.iter().take(3) {
+                let tid = track.id_string();
+                let info = client.get_download_info(&tid).await.expect("download info");
+                println!("TRACK: {} — {} (id={})", track.artist_names(), track.title, tid);
+                for it in &info {
+                    println!("  codec: {}, bitrate: {} kbps, direct: {}", it.codec, it.bitrate_in_kbps, it.direct);
+                }
             }
         }
     }
