@@ -791,6 +791,45 @@ impl DesktopApp {
         (clicked, hovered)
     }
 
+    /// Рендерит фирменный значок скачанного трека: зелёная стрелка вниз с горизонтальной черточкой (как в Spotify / YM)
+    fn render_downloaded_badge(ui: &mut egui::Ui, size: f32) -> (bool, bool) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+        let hovered = resp.hovered();
+        let clicked = resp.clicked();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let resp = resp.on_hover_text("✓ Трек скачан на этот компьютер (кликните, чтобы показать в папке)");
+        let clicked = clicked || resp.clicked();
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let color = if hovered {
+                Color32::from_rgb(110, 240, 140)
+            } else {
+                Color32::from_rgb(70, 215, 115)
+            };
+            let stroke = egui::Stroke::new(1.6, color);
+
+            let center_x = rect.center().x;
+            let top_y = rect.min.y + size * 0.15;
+            let arrow_tip_y = rect.max.y - size * 0.35;
+            // Вертикальный стержень стрелки
+            painter.line_segment([egui::pos2(center_x, top_y), egui::pos2(center_x, arrow_tip_y)], stroke);
+
+            // Наконечник стрелки (крылья галочки вниз)
+            let head_size = size * 0.28;
+            painter.line_segment([egui::pos2(center_x - head_size, arrow_tip_y - head_size), egui::pos2(center_x, arrow_tip_y)], stroke);
+            painter.line_segment([egui::pos2(center_x + head_size, arrow_tip_y - head_size), egui::pos2(center_x, arrow_tip_y)], stroke);
+
+            // Горизонтальная черточка снизу
+            let bar_y = rect.max.y - size * 0.15;
+            let bar_half_w = size * 0.35;
+            painter.line_segment([egui::pos2(center_x - bar_half_w, bar_y), egui::pos2(center_x + bar_half_w, bar_y)], stroke);
+        }
+        (clicked, hovered)
+    }
+
     /// Рендерит список исполнителей трека (включая `decomposed` / `feat.`), где каждый исполнитель — отдельная кликабельная ссылка.
     /// Если исполнителей слишком много для ширины колонки (например, 9 артистов в `KONSTRUKT`),
     /// выводит помещающихся исполнителей без наложения и компактную кнопку `+N` с выпадающим списком всех артистов.
@@ -1129,6 +1168,31 @@ impl DesktopApp {
                 ui.close_menu();
             }
         }
+
+        let is_dl = crate::core::config::is_track_downloaded(&ctx_track);
+        if is_dl {
+            let file_path = crate::core::config::get_downloads_dir().join(crate::core::config::get_track_filename(&ctx_track));
+            if ui.button("📂  Показать файл в папке").clicked() {
+                crate::core::config::open_in_explorer(&file_path);
+                ui.close_menu();
+            }
+            if ui.button("🗑  Удалить скачанный файл с ПК").clicked() {
+                if crate::core::config::delete_downloaded_track(&ctx_track) {
+                    self.status_text = format!("Удален файл трека: {}", ctx_track.title);
+                }
+                ui.close_menu();
+            }
+        } else {
+            if ui.button("💾  Скачать трек").clicked() {
+                self.status_text = format!("Скачивание: {}...", ctx_track.title);
+                let _ = self.player_cmd_tx.send(PlayerCommand::DownloadTrack(ctx_track.clone()));
+                ui.close_menu();
+            }
+        }
+        if ui.button("📁  Перейти в папку загрузок").clicked() {
+            crate::core::config::open_in_explorer(&crate::core::config::get_downloads_dir());
+            ui.close_menu();
+        }
         if let Some(q_idx) = extra_remove_queue {
             ui.separator();
             if ui.button("🗑  Удалить из очереди").clicked() {
@@ -1310,6 +1374,21 @@ impl DesktopApp {
                             sub_clicked = true;
                         }
                     });
+
+                    // 6.1. Значок скачанного трека (зеленая стрелка вниз с черточкой)
+                    if crate::core::config::is_track_downloaded(track) {
+                        ui.push_id("row_dl_badge", |ui| {
+                            let (dl_clicked, dl_hovered) = Self::render_downloaded_badge(ui, 14.0);
+                            if dl_hovered {
+                                sub_hovered = true;
+                            }
+                            if dl_clicked {
+                                sub_clicked = true;
+                                let file_path = crate::core::config::get_downloads_dir().join(crate::core::config::get_track_filename(track));
+                                crate::core::config::open_in_explorer(&file_path);
+                            }
+                        });
+                    }
 
                     // 6.5. Кнопка быстрого добавления в очередь (➕)
                     ui.push_id("row_queue_btn", |ui| {
@@ -1578,6 +1657,21 @@ impl DesktopApp {
                             sub_clicked = true;
                         }
                     });
+
+                    // 6.1. Значок скачанного трека
+                    if crate::core::config::is_track_downloaded(track) {
+                        ui.push_id("chart_dl_badge", |ui| {
+                            let (dl_clicked, dl_hovered) = Self::render_downloaded_badge(ui, 14.0);
+                            if dl_hovered {
+                                sub_hovered = true;
+                            }
+                            if dl_clicked {
+                                sub_clicked = true;
+                                let file_path = crate::core::config::get_downloads_dir().join(crate::core::config::get_track_filename(track));
+                                crate::core::config::open_in_explorer(&file_path);
+                            }
+                        });
+                    }
 
                     // 6.5. Кнопка быстрого добавления в очередь (➕)
                     ui.push_id("chart_queue_btn", |ui| {
@@ -1909,6 +2003,9 @@ impl eframe::App for DesktopApp {
                 }
                 PlayerEvent::StatusChanged(status) => {
                     self.status_text = status;
+                }
+                PlayerEvent::TrackDownloaded { track, file_path: _ } => {
+                    self.status_text = format!("✓ Скачан: {} — {}", track.artist_names(), track.title);
                 }
                 PlayerEvent::Error(err) => {
                     self.status_text = format!("Ошибка: {err}");
@@ -2392,6 +2489,28 @@ impl eframe::App for DesktopApp {
                                     let (h_clicked, _) = Self::render_like_button(ui, is_liked, 14.0);
                                     if h_clicked {
                                         let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(track.clone()));
+                                    }
+
+                                    let is_dl = crate::core::config::is_track_downloaded(track);
+                                    if is_dl {
+                                        let (dl_clicked, _) = Self::render_downloaded_badge(ui, 15.0);
+                                        if dl_clicked {
+                                            let file_path = crate::core::config::get_downloads_dir().join(crate::core::config::get_track_filename(track));
+                                            crate::core::config::open_in_explorer(&file_path);
+                                        }
+                                    } else {
+                                        let dl_btn = egui::Button::new(
+                                            egui::RichText::new("💾")
+                                                .font(FontId::proportional(13.0))
+                                                .color(Color32::from_rgb(160, 165, 180)),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .frame(false);
+                                        let dl_resp = ui.add(dl_btn);
+                                        if dl_resp.on_hover_text("Скачать трек на компьютер (downloads/)").clicked() {
+                                            self.status_text = format!("Скачивание: {}...", track.title);
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::DownloadTrack(track.clone()));
+                                        }
                                     }
                                 }
                             });
@@ -5620,6 +5739,58 @@ impl eframe::App for DesktopApp {
                                                 );
                                             });
                                         }
+                                    });
+
+                                    ui.add_space(14.0);
+
+                                    // Блок 3: Локальные загрузки треков
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("💾 Локальные загрузки треков (офлайн MP3)")
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        let dl_dir = crate::core::config::get_downloads_dir();
+                                        let (dl_count, dl_bytes) = crate::core::config::get_downloads_stats();
+                                        let dl_mb = (dl_bytes as f64) / (1024.0 * 1024.0);
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Папка сохранения:")
+                                                    .font(FontId::proportional(12.0))
+                                                    .color(Color32::from_rgb(170, 175, 190)),
+                                            );
+                                            ui.monospace(
+                                                egui::RichText::new(dl_dir.display().to_string())
+                                                    .font(FontId::monospace(11.5))
+                                                    .color(Color32::from_rgb(200, 220, 255)),
+                                            );
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("Сохранено: {} треков ({:.1} МБ)", dl_count, dl_mb))
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::WHITE),
+                                            );
+
+                                            ui.add_space(12.0);
+                                            if ui.button("📂  Открыть папку в Проводнике").clicked() {
+                                                crate::core::config::open_in_explorer(&dl_dir);
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("• Треки сохраняются в формате MP3 с исходным битрейтом стриминга Яндекса\n• Кнопка быстрой загрузки 💾 доступна в нижнем плеере и в контекстном меню (ПКМ) любого трека\n• Если трек уже играет или закэширован в оперативной памяти, он сохраняется мгновенно без повторного скачивания")
+                                                .font(FontId::proportional(11.5))
+                                                .color(Color32::from_rgb(140, 145, 160)),
+                                        );
                                     });
 
                                     ui.add_space(30.0);

@@ -71,3 +71,76 @@
 3. Pre-buffering и RAM-кэш (0 мс) продолжают работать для последующих треков.
 4. Все 28+ тестов воркспейса зелёные.
 5. Инварианты зафиксированы в `SYSTEM_INVARIANTS.md`.
+
+---
+
+# План: Интеграция скроблинга в ListenBrainz (Open-Source Music Scrobbling)
+
+## 1. Контекст и цели
+- **Цель:** дать пользователю возможность автоматически сохранять всю историю прослушиваний в открытый сервис **ListenBrainz** (MetaBrainz Foundation) с поддержкой автоматического ретранслирования в **Last.fm**.
+- **Преимущества ListenBrainz:**
+  - 100% Open Source, некоммерческий, бесплатный навсегда;
+  - Простой и чистый JSON REST API (без устаревших MD5-подписей и сессий Last.fm);
+  - Встроенный в профиль ListenBrainz переключатель «Скробблить в Last.fm» закрывает сразу две платформы одним сетевым запросом.
+
+---
+
+## 2. Спецификация API ListenBrainz
+- **Базовый URL:** `https://api.listenbrainz.org/1`
+- **Авторизация:** заголовок `Authorization: Token <USER_TOKEN>` (токен генерируется бесплатно в профиле ListenBrainz).
+- **Эндпоинт отправки:** `POST https://api.listenbrainz.org/1/submit-listens`
+- **Типы событий:**
+  1. `listen_type: "playing_now"` — отправляется в момент старта трека (отображение статуса «Слушает сейчас» в профиле).
+  2. `listen_type: "single"` — отправляется при прослушивании > 50% длительности трека или после 4 минут (официальный стандарт скробблинга).
+- **Формат полезной нагрузки (JSON):**
+  ```json
+  {
+    "listen_type": "single",
+    "payload": [
+      {
+        "listened_at": 1731000000,
+        "track_metadata": {
+          "artist_name": "Twenty One Pilots",
+          "track_name": "Chlorine",
+          "release_name": "Trench",
+          "additional_info": {
+            "media_player": "YaMusic Native",
+            "submission_client": "yamusic-desktop",
+            "duration_ms": 324000
+          }
+        }
+      }
+    ]
+  }
+  ```
+
+---
+
+## 3. Архитектура и шаги реализации в клиенте
+
+### Шаг 1. Конфигурация (`desktop/src/core/config.rs`)
+- Добавить в `AppConfig` поля:
+  - `listenbrainz_enabled: bool` (по умолчанию `false`);
+  - `listenbrainz_token: Option<String>` (персистентный User Token из `%APPDATA%\yamusic-desktop\config.json`).
+
+### Шаг 2. Модуль клиента (`desktop/src/core/scrobbler/listenbrainz.rs`)
+- Создать легковесный асинхронный клиент `ListenBrainzClient`:
+  - `send_playing_now(track: &Track)`
+  - `send_scrobble(track: &Track, listened_at_timestamp: u64)`
+- Использовать уже существующий `reqwest` с таймаутом 5 секунд.
+- Ошибки сети логировать тихо и не прерывать воспроизведение.
+
+### Шаг 3. Интеграция в `PlayerService` (`desktop/src/core/audio/player_service.rs`)
+- При старте трека (`TrackStarted`):
+  - Сбрасывать счетчик прослушанного времени трека;
+  - Если скроблинг включен, в фоне слать `playing_now`.
+- При обновлении позиции (`PositionUpdated`):
+  - Отслеживать момент достижения 50% длительности (или 240 секунд);
+  - Однократно отправлять `single` скроббл для текущего трека (флаг `has_scrobbled_current: bool` для защиты от повторов).
+
+### Шаг 4. Настройки в GUI (`desktop/src/ui/mod.rs`, раздел «Настройки»)
+- Чекбокс `☑ Включить скроблинг в ListenBrainz`.
+- Поле для ввода токена с маскированием и кнопка «Проверить подключение».
+- Кликабельная ссылка `Получить токен на listenbrainz.org/profile/`.
+- Подсказка: *«Для синхронизации с Last.fm включите привязку аккаунта в настройках профиля ListenBrainz»*.
+

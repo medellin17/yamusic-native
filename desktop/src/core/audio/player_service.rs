@@ -110,6 +110,8 @@ pub enum PlayerCommand {
         position: Duration,
         playlist_tracks: Option<Vec<Track>>,
     },
+    /// Скачать трек в локальную папку downloads/
+    DownloadTrack(Track),
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -240,6 +242,11 @@ pub enum PlayerEvent {
         queue: Vec<Track>,
         history: Vec<Track>,
         previous_tracks: Vec<Track>,
+    },
+    /// Трек успешно скачан в локальную папку
+    TrackDownloaded {
+        track: Track,
+        file_path: std::path::PathBuf,
     },
     /// Ошибка при воспроизведении или загрузке
     Error(String),
@@ -1187,6 +1194,93 @@ impl PlayerService {
             PlayerCommand::InternalLikedLoaded(tracks) => {
                 self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
                 self.cached_liked_tracks = Some(tracks);
+            }
+            PlayerCommand::DownloadTrack(track) => {
+                let track_id = track.id_string();
+                let event_tx = self.event_tx.clone();
+                let dir = crate::core::config::get_downloads_dir();
+                let filename = crate::core::config::get_track_filename(&track);
+                let target_path = dir.join(&filename);
+
+                // Если трек уже существует на диске
+                if target_path.exists() {
+                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Трек уже скачан: {filename}")));
+                    let _ = event_tx.send(PlayerEvent::TrackDownloaded {
+                        track: track.clone(),
+                        file_path: target_path,
+                    });
+                } else if let Some(cached_bytes) = self.get_cached_track_bytes(&track_id) {
+                    // 1. Проверяем наличие в RAM-кэше плеера (мгновенное сохранение)
+                    let t_clone = track.clone();
+                    let f_path = target_path.clone();
+                    let e_tx = event_tx.clone();
+                    let api_opt = self.api_client.clone();
+                    tokio::spawn(async move {
+                        match tokio::fs::write(&f_path, cached_bytes).await {
+                            Ok(_) => {
+                                // Загружаем обложку и внедряем ID3v2 метаданные
+                                let cover_bytes = if let (Some(cover_url), Some(api)) = (t_clone.cover_url(400), &api_opt) {
+                                    api.download_track_bytes(&cover_url).await.ok()
+                                } else {
+                                    None
+                                };
+                                crate::core::config::embed_id3_metadata(&f_path, &t_clone, cover_bytes.as_deref());
+
+                                let _ = e_tx.send(PlayerEvent::StatusChanged(format!("Скачан: {} — {}", t_clone.artist_names(), t_clone.title)));
+                                let _ = e_tx.send(PlayerEvent::TrackDownloaded {
+                                    track: t_clone,
+                                    file_path: f_path,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = e_tx.send(PlayerEvent::Error(format!("Ошибка сохранения файла: {e}")));
+                            }
+                        }
+                    });
+                } else if let Some(api) = self.api_client.clone() {
+                    // 2. Если трека нет в кэше — качаем по сети в фоне
+                    let t_clone = track.clone();
+                    let f_path = target_path.clone();
+                    let e_tx = event_tx.clone();
+                    let api_clone = api.clone();
+                    tokio::spawn(async move {
+                        let _ = e_tx.send(PlayerEvent::StatusChanged(format!("Скачивание: {} — {}...", t_clone.artist_names(), t_clone.title)));
+                        match api_clone.get_stream_url(&track_id).await {
+                            Ok(stream_url) => {
+                                match api_clone.download_track_bytes(&stream_url).await {
+                                    Ok(bytes) => {
+                                        match tokio::fs::write(&f_path, bytes).await {
+                                            Ok(_) => {
+                                                // Загружаем обложку и внедряем ID3v2 метаданные
+                                                let cover_bytes = if let Some(cover_url) = t_clone.cover_url(400) {
+                                                    api_clone.download_track_bytes(&cover_url).await.ok()
+                                                } else {
+                                                    None
+                                                };
+                                                crate::core::config::embed_id3_metadata(&f_path, &t_clone, cover_bytes.as_deref());
+
+                                                let _ = e_tx.send(PlayerEvent::StatusChanged(format!("Скачан: {} — {}", t_clone.artist_names(), t_clone.title)));
+                                                let _ = e_tx.send(PlayerEvent::TrackDownloaded {
+                                                    track: t_clone,
+                                                    file_path: f_path,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = e_tx.send(PlayerEvent::Error(format!("Ошибка сохранения файла: {e}")));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = e_tx.send(PlayerEvent::Error(format!("Ошибка скачивания аудио: {e}")));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = e_tx.send(PlayerEvent::Error(format!("Не удалось получить ссылку на трек: {e}")));
+                            }
+                        }
+                    });
+                }
             }
         }
     }

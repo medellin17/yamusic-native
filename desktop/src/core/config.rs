@@ -116,6 +116,154 @@ pub fn save_cached_liked_tracks(tracks: &[Track]) {
     }
 }
 
+/// Санитизирует строку для использования в качестве безопасного имени файла на Windows
+pub fn sanitize_filename(name: &str) -> String {
+    let forbidden = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let filtered: String = name
+        .chars()
+        .map(|c| if forbidden.contains(&c) || (c as u32) < 32 { '_' } else { c })
+        .collect();
+    let trimmed = filtered.trim_matches(|c| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "track".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Формирует стандартное имя файла для скачиваемого трека: "Исполнитель - Название.mp3"
+pub fn get_track_filename(track: &Track) -> String {
+    let artist = sanitize_filename(&track.artist_names());
+    let title = sanitize_filename(&track.title);
+    if artist.is_empty() || artist == "Неизвестный исполнитель" {
+        format!("{title}.mp3")
+    } else {
+        format!("{artist} - {title}.mp3")
+    }
+}
+
+/// Возвращает путь к стандартной локальной папке загрузок треков (downloads/ внутри проекта)
+pub fn get_downloads_dir() -> PathBuf {
+    // 1. Проверяем текущую рабочую директорию (cargo run или запуск из корня)
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").exists() && cwd.join("desktop").exists() {
+            let dir = cwd.join("downloads");
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    // 2. Проверяем относительно бинарника (target/debug или target/release)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(target_dir) = exe.parent().and_then(|p| p.parent()) {
+            if let Some(repo_root) = target_dir.parent() {
+                if repo_root.join("Cargo.toml").exists() && repo_root.join("desktop").exists() {
+                    let dir = repo_root.join("downloads");
+                    let _ = fs::create_dir_all(&dir);
+                    return dir;
+                }
+            }
+        }
+    }
+    // 3. Fallback: папка downloads в текущей директории
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("downloads");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Проверяет, скачан ли данный трек в локальную папку загрузок
+pub fn is_track_downloaded(track: &Track) -> bool {
+    let dir = get_downloads_dir();
+    let filename = get_track_filename(track);
+    dir.join(filename).exists()
+}
+
+/// Возвращает статистику папки загрузок: (количество треков, общий размер в байтах)
+pub fn get_downloads_stats() -> (usize, u64) {
+    let dir = get_downloads_dir();
+    let mut count = 0;
+    let mut total_size = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    count += 1;
+                    total_size += meta.len();
+                }
+            }
+        }
+    }
+    (count, total_size)
+}
+
+/// Удаляет скачанный трек с локального диска
+pub fn delete_downloaded_track(track: &Track) -> bool {
+    let dir = get_downloads_dir();
+    let filename = get_track_filename(track);
+    let path = dir.join(filename);
+    if path.exists() {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
+}
+
+/// Записывает ID3v2.3 теги (название, артист, альбом, год, номер трека, обложка) в MP3 файл
+pub fn embed_id3_metadata(file_path: &std::path::Path, track: &Track, cover_bytes: Option<&[u8]>) {
+    use id3::{Tag, TagLike, Version};
+    use id3::frame::{Picture, PictureType};
+
+    let mut tag = Tag::read_from_path(file_path).unwrap_or_else(|_| Tag::new());
+    tag.set_title(track.title.clone());
+    tag.set_artist(track.artist_names());
+    if let Some(album) = track.albums.first() {
+        tag.set_album(album.title_or_default());
+        if let Some(year) = album.year {
+            tag.set_year(year as i32);
+        }
+        if let Some(genre) = &album.genre {
+            tag.set_genre(genre);
+        }
+    }
+    if let Some(cover) = cover_bytes {
+        if !cover.is_empty() {
+            tag.add_frame(Picture {
+                mime_type: "image/jpeg".to_string(),
+                picture_type: PictureType::CoverFront,
+                description: "Cover".to_string(),
+                data: cover.to_vec(),
+            });
+        }
+    }
+    let _ = tag.write_to_path(file_path, Version::Id3v23);
+}
+
+/// Открывает файл или папку в Проводнике Windows
+pub fn open_in_explorer(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer");
+        if path.is_file() {
+            cmd.raw_arg(format!(r#"/select,"{}""#, path.display()));
+        } else if path.exists() {
+            cmd.raw_arg(format!(r#""{}""#, path.display()));
+        } else if let Some(parent) = path.parent() {
+            if parent.exists() {
+                cmd.raw_arg(format!(r#""{}""#, parent.display()));
+            } else {
+                cmd.raw_arg(format!(r#""{}""#, get_downloads_dir().display()));
+            }
+        } else {
+            cmd.raw_arg(format!(r#""{}""#, get_downloads_dir().display()));
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +286,21 @@ mod tests {
         let loaded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!((loaded.volume - 0.42).abs() < 1e-4);
         assert_eq!(loaded.last_position_secs, Some(45.5));
+    }
+
+    #[test]
+    fn test_sanitize_filename() {
+        assert_eq!(sanitize_filename("Twenty One Pilots"), "Twenty One Pilots");
+        assert_eq!(sanitize_filename("AC/DC"), "AC_DC");
+        assert_eq!(sanitize_filename("Track: Subtitle? *Yes*"), "Track_ Subtitle_ _Yes_");
+        assert_eq!(sanitize_filename("...trailing dots..."), "trailing dots");
+        assert_eq!(sanitize_filename("   "), "track");
+    }
+
+    #[test]
+    fn test_downloads_dir_exists() {
+        let dir = get_downloads_dir();
+        assert!(dir.exists(), "Downloads dir should be created");
+        assert!(dir.is_dir(), "Downloads dir should be a directory");
     }
 }
