@@ -109,7 +109,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PlayerService::spawn(api_client, audio_cmd_tx, audio_event_rx, initial_volume);
 
     // Восстанавливаем последний прослушанный трек и контекст очереди из конфигурации (на паузе)
-    if let Some(last_track) = config.last_track {
+    if let Some(mut last_track) = config.last_track {
+        if !last_track.is_explicit() {
+            let cache_path = core::config::get_liked_tracks_cache_path();
+            if let Ok(data) = std::fs::read_to_string(&cache_path) {
+                if let Ok(liked) = serde_json::from_str::<Vec<core::api::models::Track>>(&data) {
+                    let last_id = last_track.id_string();
+                    if let Some(found) = liked.iter().find(|t| t.id_string() == last_id) {
+                        last_track.explicit = found.explicit;
+                        last_track.content_warning = found.content_warning.clone();
+                        last_track.disclaimers = found.disclaimers.clone();
+                    }
+                }
+            }
+        }
         let pos = Duration::from_secs_f64(config.last_position_secs.unwrap_or(0.0).max(0.0));
         let _ = player_cmd_tx.send(PlayerCommand::RestoreSavedState {
             track: last_track,

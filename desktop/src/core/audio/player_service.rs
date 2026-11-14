@@ -1257,6 +1257,14 @@ impl PlayerService {
                 }
             }
             PlayerCommand::InternalLikedLoaded(tracks) => {
+                if let Some(cur) = &mut self.current_track {
+                    let cur_id = cur.id_string();
+                    if let Some(found) = tracks.iter().find(|t| t.id_string() == cur_id) {
+                        cur.explicit = found.explicit;
+                        cur.content_warning = found.content_warning.clone();
+                        cur.disclaimers = found.disclaimers.clone();
+                    }
+                }
                 self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
                 self.cached_liked_tracks = Some(tracks);
             }
@@ -2157,11 +2165,8 @@ mod tests {
         Track {
             id: id.into(),
             title: title.to_string(),
-            cover_uri: None,
-            artists: Vec::new(),
-            albums: Vec::new(),
             duration_ms: 180000,
-            chart: None,
+            ..Default::default()
         }
     }
 
@@ -2238,10 +2243,7 @@ mod tests {
                 id: serde_json::Value::from(i),
                 title: format!("Трек {i}"),
                 duration_ms: 180000,
-                artists: Vec::new(),
-                albums: Vec::new(),
-                cover_uri: None,
-                chart: None,
+                ..Default::default()
             });
         }
         let original_ids: Vec<String> = tracks.iter().map(|t| t.id_string()).collect();

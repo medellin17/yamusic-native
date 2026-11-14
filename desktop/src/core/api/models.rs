@@ -505,7 +505,7 @@ impl PlaylistItem {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Serialize)]
+#[derive(Debug, Deserialize, Clone, Serialize, Default)]
 pub struct Track {
     pub id: serde_json::Value,
     #[serde(default)]
@@ -519,9 +519,20 @@ pub struct Track {
     #[serde(rename = "coverUri")]
     pub cover_uri: Option<String>,
     pub chart: Option<ChartInfo>,
+    #[serde(default)]
+    pub explicit: Option<bool>,
+    #[serde(rename = "contentWarning", default)]
+    pub content_warning: Option<String>,
+    #[serde(default)]
+    pub disclaimers: Option<Vec<String>>,
 }
 
 impl Track {
+    pub fn is_explicit(&self) -> bool {
+        self.explicit.unwrap_or(false)
+            || self.content_warning.as_deref() == Some("explicit")
+            || self.disclaimers.as_ref().map(|d| d.iter().any(|s| s == "explicit")).unwrap_or(false)
+    }
     pub fn id_string(&self) -> String {
         match &self.id {
             serde_json::Value::String(s) => s.clone(),
@@ -1144,5 +1155,24 @@ mod tests {
 
         let fallback = make_gp("customAlgo", "Супер Премьеры месяца");
         assert_eq!(fallback.kind_type(), PersonalPlaylistType::Premiere);
+    }
+
+    #[test]
+    fn test_track_explicit_detection() {
+        let json_explicit_bool = r#"{ "id": 1, "title": "Track 1", "explicit": true }"#;
+        let t1: Track = serde_json::from_str(json_explicit_bool).unwrap();
+        assert!(t1.is_explicit());
+
+        let json_explicit_cw = r#"{ "id": 2, "title": "Track 2", "contentWarning": "explicit" }"#;
+        let t2: Track = serde_json::from_str(json_explicit_cw).unwrap();
+        assert!(t2.is_explicit());
+
+        let json_explicit_disclaimer = r#"{ "id": 3, "title": "Track 3", "disclaimers": ["explicit", "other"] }"#;
+        let t3: Track = serde_json::from_str(json_explicit_disclaimer).unwrap();
+        assert!(t3.is_explicit());
+
+        let json_clean = r#"{ "id": 4, "title": "Clean Track" }"#;
+        let t4: Track = serde_json::from_str(json_clean).unwrap();
+        assert!(!t4.is_explicit());
     }
 }

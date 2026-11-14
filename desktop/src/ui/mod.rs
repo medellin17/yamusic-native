@@ -850,6 +850,70 @@ impl DesktopApp {
         (clicked, hovered)
     }
 
+    /// Рендерит компактный бейдж [E] (Explicit / ненормативная лексика)
+    fn render_explicit_badge(ui: &mut egui::Ui, is_light: bool) {
+        let size = Vec2::new(14.0, 14.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        resp.on_hover_text("Ненормативная лексика (Explicit)");
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let (bg_color, stroke_color, text_color) = if is_light {
+                (
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 18),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                    Color32::from_rgb(35, 40, 50),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                    Color32::from_rgb(175, 180, 195),
+                )
+            };
+
+            painter.rect(
+                rect,
+                Rounding::same(3.0),
+                bg_color,
+                Stroke::new(0.8, stroke_color),
+            );
+
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "E",
+                FontId::monospace(9.0),
+                text_color,
+            );
+        }
+    }
+
+    fn is_current_track_explicit(&self) -> bool {
+        if let Some(track) = &self.current_track {
+            if track.is_explicit() {
+                return true;
+            }
+            let cur_id = track.id_string();
+            if let Some(found) = self.liked_tracks.iter().find(|t| t.id_string() == cur_id) {
+                if found.is_explicit() {
+                    return true;
+                }
+            }
+            if let Some(found) = self.queue_tracks.iter().find(|t| t.id_string() == cur_id) {
+                if found.is_explicit() {
+                    return true;
+                }
+            }
+            if let Some(found) = self.playlist_previous_tracks.iter().find(|t| t.id_string() == cur_id) {
+                if found.is_explicit() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Рендерит список исполнителей трека (включая `decomposed` / `feat.`), где каждый исполнитель — отдельная кликабельная ссылка.
     /// Если исполнителей слишком много для ширины колонки (например, 9 артистов в `KONSTRUKT`),
     /// выводит помещающихся исполнителей без наложения и компактную кнопку `+N` с выпадающим списком всех артистов.
@@ -1320,6 +1384,9 @@ impl DesktopApp {
                     } else {
                         Color32::WHITE
                     };
+                    let is_exp = track.is_explicit();
+                    let effective_title_w = if is_exp { (title_w - 20.0).max(40.0) } else { title_w };
+
                     let title_btn = egui::Button::new(
                         egui::RichText::new(&track.title)
                             .color(title_color)
@@ -1330,12 +1397,18 @@ impl DesktopApp {
                     .frame(false)
                     .truncate();
 
-                    let title_resp = ui.add_sized(Vec2::new(title_w, 28.0), title_btn);
+                    let title_resp = ui.add_sized(Vec2::new(effective_title_w, 28.0), title_btn);
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if title_resp.clicked() {
                         play_clicked = true;
+                    }
+
+                    if is_exp {
+                        ui.add_space(2.0);
+                        Self::render_explicit_badge(ui, false);
+                        ui.add_space(4.0);
                     }
 
                     // 4. Исполнители (индивидуальные ссылки + выпадающее меню `+N`, если их много)
@@ -1608,6 +1681,9 @@ impl DesktopApp {
                     } else {
                         Color32::WHITE
                     };
+                    let is_exp = track.is_explicit();
+                    let effective_title_w = if is_exp { (title_w - 20.0).max(40.0) } else { title_w };
+
                     let title_btn = egui::Button::new(
                         egui::RichText::new(&track.title)
                             .color(title_color)
@@ -1618,12 +1694,18 @@ impl DesktopApp {
                     .frame(false)
                     .truncate();
 
-                    let title_resp = ui.add_sized(Vec2::new(title_w, 28.0), title_btn);
+                    let title_resp = ui.add_sized(Vec2::new(effective_title_w, 28.0), title_btn);
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if title_resp.clicked() {
                         play_clicked = true;
+                    }
+
+                    if is_exp {
+                        ui.add_space(2.0);
+                        Self::render_explicit_badge(ui, false);
+                        ui.add_space(4.0);
                     }
 
                     // 4. Исполнители (индивидуальные ссылки)
@@ -1873,6 +1955,14 @@ impl eframe::App for DesktopApp {
                 }
                 PlayerEvent::LikedTracksLoaded(tracks) => {
                     self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
+                    if let Some(cur) = &mut self.current_track {
+                        let cur_id = cur.id_string();
+                        if let Some(found) = tracks.iter().find(|t| t.id_string() == cur_id) {
+                            cur.explicit = found.explicit;
+                            cur.content_warning = found.content_warning.clone();
+                            cur.disclaimers = found.disclaimers.clone();
+                        }
+                    }
                     self.liked_tracks = tracks;
                     self.is_loading_collection = false;
                     self.collection_loaded = true;
@@ -2520,6 +2610,10 @@ impl eframe::App for DesktopApp {
                                             open_player_album = oa;
                                         }
                                     });
+                                }
+
+                                if self.is_current_track_explicit() {
+                                    Self::render_explicit_badge(ui, false);
                                 }
 
                                 if let Some(track) = &self.current_track {
@@ -6311,17 +6405,26 @@ impl DesktopApp {
                             ui.set_width(140.0);
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
 
-                            let title = if self.current_title.chars().count() > 18 {
+                            let is_exp = self.current_track.as_ref().map(|t| t.is_explicit()).unwrap_or(false);
+                            let title = if is_exp && self.current_title.chars().count() > 14 {
+                                format!("{}...", self.current_title.chars().take(13).collect::<String>())
+                            } else if self.current_title.chars().count() > 18 {
                                 format!("{}...", self.current_title.chars().take(17).collect::<String>())
                             } else {
                                 self.current_title.clone()
                             };
-                            ui.label(
-                                egui::RichText::new(title)
-                                    .color(Color32::from_rgba_unmultiplied(18, 20, 26, text_alpha_u8))
-                                    .font(FontId::proportional(13.5))
-                                    .strong(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .color(Color32::from_rgba_unmultiplied(18, 20, 26, text_alpha_u8))
+                                        .font(FontId::proportional(13.5))
+                                        .strong(),
+                                );
+                                if is_exp {
+                                    Self::render_explicit_badge(ui, true);
+                                }
+                            });
 
                             let artist = if self.current_artist.chars().count() > 22 {
                                 format!("{}...", self.current_artist.chars().take(21).collect::<String>())
@@ -6594,14 +6697,19 @@ impl DesktopApp {
                                             // Название и артист
                                             ui.vertical(|ui| {
                                                 ui.set_width(175.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&tr.title)
-                                                            .font(FontId::proportional(12.0))
-                                                            .color(Color32::from_rgb(180, 185, 200)),
-                                                    )
-                                                    .truncate(),
-                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&tr.title)
+                                                                .font(FontId::proportional(12.0))
+                                                                .color(Color32::from_rgb(180, 185, 200)),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if tr.is_explicit() {
+                                                        Self::render_explicit_badge(ui, false);
+                                                    }
+                                                });
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(tr.artist_names())
@@ -6708,12 +6816,17 @@ impl DesktopApp {
                                         } else {
                                             &self.current_title
                                         };
-                                        ui.label(
-                                            egui::RichText::new(title)
-                                                .font(FontId::proportional(13.0))
-                                                .color(Color32::from_rgb(255, 204, 0))
-                                                .strong(),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(title)
+                                                    .font(FontId::proportional(13.0))
+                                                    .color(Color32::from_rgb(255, 204, 0))
+                                                    .strong(),
+                                            );
+                                            if self.current_track.as_ref().map(|t| t.is_explicit()).unwrap_or(false) {
+                                                Self::render_explicit_badge(ui, false);
+                                            }
+                                        });
                                         let art = if self.current_artist.is_empty() {
                                             "—"
                                         } else {
@@ -6829,15 +6942,20 @@ impl DesktopApp {
                                                         // Название и артист
                                                         ui.vertical(|ui| {
                                                             ui.set_width(170.0);
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&tr.title)
-                                                                        .font(FontId::proportional(12.5))
-                                                                        .color(Color32::WHITE)
-                                                                        .strong(),
-                                                                )
-                                                                .truncate(),
-                                                            );
+                                                            ui.horizontal(|ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&tr.title)
+                                                                            .font(FontId::proportional(12.5))
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                if tr.is_explicit() {
+                                                                    Self::render_explicit_badge(ui, false);
+                                                                }
+                                                            });
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(tr.artist_names())
@@ -6997,15 +7115,20 @@ impl DesktopApp {
                                                         // Название и артист
                                                         ui.vertical(|ui| {
                                                             ui.set_width(170.0);
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&tr.title)
-                                                                        .font(FontId::proportional(12.5))
-                                                                        .color(Color32::WHITE)
-                                                                        .strong(),
-                                                                )
-                                                                .truncate(),
-                                                            );
+                                                            ui.horizontal(|ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&tr.title)
+                                                                            .font(FontId::proportional(12.5))
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                if tr.is_explicit() {
+                                                                    Self::render_explicit_badge(ui, false);
+                                                                }
+                                                            });
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(tr.artist_names())
