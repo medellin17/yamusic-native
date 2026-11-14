@@ -112,6 +112,21 @@ pub enum PlayerCommand {
     },
     /// Скачать трек в локальную папку downloads/
     DownloadTrack(Track),
+    /// Включить / выключить скробблинг Last.fm
+    SetLastFmEnabled(bool),
+    /// Обновить сессию Last.fm после авторизации
+    SetLastFmSession {
+        session_key: String,
+        username: String,
+    },
+    /// Выйти из аккаунта Last.fm
+    LogoutLastFm,
+    /// Принудительно отправить ожидающие скробблы из офлайн-очереди
+    FlushLastFmQueue,
+    /// Запустить процесс веб-авторизации Last.fm в браузере
+    StartLastFmAuth,
+    /// Проверить результат авторизации Last.fm вручную по токену
+    VerifyLastFmToken(String),
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -248,7 +263,23 @@ pub enum PlayerEvent {
         track: Track,
         file_path: std::path::PathBuf,
     },
+    /// Статус скробблера Last.fm для текущего трека
+    LastFmStatusChanged(LastFmTrackState),
+    /// Процесс авторизации Last.fm запущен в браузере
+    LastFmAuthStarted {
+        token: String,
+        auth_url: String,
+    },
     /// Ошибка при воспроизведении или загрузке
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastFmTrackState {
+    Disabled,
+    Idle,
+    NowPlaying,
+    Scrobbled,
     Error(String),
 }
 
@@ -300,6 +331,22 @@ pub struct PlayerService {
     last_config_save_time: Option<Instant>,
     pending_seek_on_start: Option<Duration>,
     current_playback_id: u64,
+
+    lastfm_client: Option<crate::core::scrobbler::LastFmClient>,
+    lastfm_session_key: Option<String>,
+    lastfm_enabled: bool,
+    scrobble_tracker: Option<ScrobbleTracker>,
+}
+
+#[derive(Debug)]
+struct ScrobbleTracker {
+    playback_id: u64,
+    track: Track,
+    started_at_unix: u64,
+    last_resume_instant: Option<Instant>,
+    accumulated_duration: Duration,
+    now_playing_sent: bool,
+    scrobble_sent: bool,
 }
 
 impl PlayerService {
@@ -318,6 +365,12 @@ impl PlayerService {
             .as_ref()
             .map(|tracks| tracks.iter().map(|t| t.id_string()).collect())
             .unwrap_or_default();
+
+        let cfg = crate::core::config::load_config();
+        let lastfm_client = crate::core::config::get_lastfm_credentials(&cfg)
+            .map(|(k, s)| crate::core::scrobbler::LastFmClient::new(k, s));
+        let lastfm_session_key = cfg.lastfm_session_key;
+        let lastfm_enabled = cfg.lastfm_enabled;
 
         let mut service = Self {
             api_client,
@@ -350,7 +403,19 @@ impl PlayerService {
             last_config_save_time: None,
             pending_seek_on_start: None,
             current_playback_id: 0,
+            lastfm_client,
+            lastfm_session_key,
+            lastfm_enabled,
+            scrobble_tracker: None,
         };
+
+        if lastfm_enabled {
+            let self_cmd = cmd_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = self_cmd.send(PlayerCommand::FlushLastFmQueue);
+            });
+        }
 
         tokio::spawn(async move {
             service.run().await;
@@ -1282,6 +1347,123 @@ impl PlayerService {
                     });
                 }
             }
+            PlayerCommand::SetLastFmEnabled(enabled) => {
+                self.lastfm_enabled = enabled;
+                let mut cfg = crate::core::config::load_config();
+                cfg.lastfm_enabled = enabled;
+                crate::core::config::save_config(&cfg);
+                if enabled {
+                    self.flush_scrobbles_queue();
+                }
+                let _ = self.event_tx.send(PlayerEvent::LastFmStatusChanged(if enabled {
+                    LastFmTrackState::Idle
+                } else {
+                    LastFmTrackState::Disabled
+                }));
+            }
+            PlayerCommand::SetLastFmSession { session_key, username } => {
+                self.lastfm_session_key = Some(session_key.clone());
+                let mut cfg = crate::core::config::load_config();
+                cfg.lastfm_session_key = Some(session_key);
+                cfg.lastfm_username = Some(username.clone());
+                cfg.lastfm_enabled = true;
+                crate::core::config::save_config(&cfg);
+
+                if self.lastfm_client.is_none() {
+                    self.lastfm_client = crate::core::config::get_lastfm_credentials(&cfg)
+                        .map(|(k, s)| crate::core::scrobbler::LastFmClient::new(k, s));
+                }
+
+                self.lastfm_enabled = true;
+                self.flush_scrobbles_queue();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!("Last.fm подключен: @{username}")));
+                let _ = self.event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::Idle));
+            }
+            PlayerCommand::LogoutLastFm => {
+                self.lastfm_session_key = None;
+                self.lastfm_enabled = false;
+                let mut cfg = crate::core::config::load_config();
+                cfg.lastfm_session_key = None;
+                cfg.lastfm_username = None;
+                cfg.lastfm_enabled = false;
+                crate::core::config::save_config(&cfg);
+                crate::core::config::clear_pending_scrobbles();
+                let _ = self.event_tx.send(PlayerEvent::StatusChanged("Выход из Last.fm выполнен".to_string()));
+                let _ = self.event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::Disabled));
+            }
+            PlayerCommand::FlushLastFmQueue => {
+                self.flush_scrobbles_queue();
+            }
+            PlayerCommand::StartLastFmAuth => {
+                let cfg = crate::core::config::load_config();
+                if let Some((api_key, api_secret)) = crate::core::config::get_lastfm_credentials(&cfg) {
+                    let client = crate::core::scrobbler::LastFmClient::new(api_key, api_secret);
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        match client.get_auth_token().await {
+                            Ok(token) => {
+                                let auth_url = client.build_auth_url(&token, Some("http://127.0.0.1:40123/callback"));
+                                let _ = event_tx.send(PlayerEvent::LastFmAuthStarted {
+                                    token: token.clone(),
+                                    auth_url: auth_url.clone(),
+                                });
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let _ = std::process::Command::new("rundll32")
+                                        .args(["url.dll,FileProtocolHandler", &auth_url])
+                                        .spawn();
+                                }
+                                let timeout = Duration::from_secs(120);
+                                match crate::core::scrobbler::auth_server::wait_for_auth_callback(&token, timeout).await {
+                                    Ok(cb_token) => {
+                                        match client.get_session(&cb_token).await {
+                                            Ok((session_key, username)) => {
+                                                let _ = self_cmd.send(PlayerCommand::SetLastFmSession {
+                                                    session_key,
+                                                    username,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка получения сессии Last.fm: {e}")));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Auth callback listener ended: {e}");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка получения токена Last.fm: {e}")));
+                            }
+                        }
+                    });
+                } else {
+                    let _ = self.event_tx.send(PlayerEvent::Error("Ключи Last.fm API не найдены в .env или config.json".to_string()));
+                }
+            }
+            PlayerCommand::VerifyLastFmToken(token) => {
+                let cfg = crate::core::config::load_config();
+                if let Some((api_key, api_secret)) = crate::core::config::get_lastfm_credentials(&cfg) {
+                    let client = crate::core::scrobbler::LastFmClient::new(api_key, api_secret);
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd = self.self_cmd_tx.clone();
+                    tokio::spawn(async move {
+                        match client.get_session(&token).await {
+                            Ok((session_key, username)) => {
+                                let _ = self_cmd.send(PlayerCommand::SetLastFmSession {
+                                    session_key,
+                                    username,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(PlayerEvent::Error(format!("Ошибка подтверждения сессии Last.fm: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -1290,6 +1472,143 @@ impl PlayerService {
             queue: self.queue.iter().cloned().collect(),
             history: self.history.clone(),
             previous_tracks: self.playlist_previous_tracks.clone(),
+        });
+    }
+
+    fn reset_scrobble_tracker(&mut self, track: &Track) {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        self.scrobble_tracker = Some(ScrobbleTracker {
+            playback_id: self.current_playback_id,
+            track: track.clone(),
+            started_at_unix: now_unix,
+            last_resume_instant: if self.is_playing { Some(Instant::now()) } else { None },
+            accumulated_duration: Duration::ZERO,
+            now_playing_sent: false,
+            scrobble_sent: false,
+        });
+
+        let _ = self.event_tx.send(PlayerEvent::LastFmStatusChanged(if self.lastfm_enabled {
+            LastFmTrackState::Idle
+        } else {
+            LastFmTrackState::Disabled
+        }));
+    }
+
+    fn update_scrobble_tracker_tick(&mut self) {
+        if !self.lastfm_enabled || self.lastfm_client.is_none() || self.lastfm_session_key.is_none() {
+            return;
+        }
+
+        let Some(tracker) = self.scrobble_tracker.as_mut() else {
+            return;
+        };
+
+        if self.is_playing {
+            let now = Instant::now();
+            if let Some(last_instant) = tracker.last_resume_instant {
+                let delta = now.duration_since(last_instant);
+                tracker.accumulated_duration += delta;
+            }
+            tracker.last_resume_instant = Some(now);
+        }
+
+        let _playback_id = tracker.playback_id;
+        let track = tracker.track.clone();
+        let total_duration_secs = (track.duration_ms / 1000) as f32;
+        let accumulated_secs = tracker.accumulated_duration.as_secs_f32();
+
+        // 1. Порог Now Playing (3.5 секунды)
+        if !tracker.now_playing_sent && accumulated_secs >= 3.5 {
+            tracker.now_playing_sent = true;
+            if let (Some(client), Some(sk)) = (&self.lastfm_client, &self.lastfm_session_key) {
+                let client = client.clone();
+                let sk = sk.clone();
+                let track_clone = track.clone();
+                let event_tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let artist = track_clone.artist_names();
+                    let title = &track_clone.title;
+                    let album = track_clone.albums.first().map(|a| a.title_or_default());
+                    let dur = Some((track_clone.duration_ms / 1000) as u32);
+                    match client.update_now_playing(&sk, &artist, title, album.as_deref(), dur).await {
+                        Ok(_) => {
+                            let _ = event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::NowPlaying));
+                        }
+                        Err(crate::core::scrobbler::ScrobbleError::AuthRevoked { .. }) => {
+                            let _ = event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::Error("Сессия Last.fm отозвана".to_string())));
+                        }
+                        Err(e) => {
+                            eprintln!("Last.fm now playing error: {e}");
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2. Порог Scrobble (50% длительности или 240 сек, при min длительности >= 30 сек)
+        if !tracker.scrobble_sent && total_duration_secs >= 30.0 {
+            let scrobble_threshold = (total_duration_secs / 2.0).min(240.0);
+            if accumulated_secs >= scrobble_threshold {
+                tracker.scrobble_sent = true;
+                let started_at = tracker.started_at_unix;
+                if let (Some(client), Some(sk)) = (&self.lastfm_client, &self.lastfm_session_key) {
+                    let client = client.clone();
+                    let sk = sk.clone();
+                    let track_clone = track.clone();
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd = self.self_cmd_tx.clone();
+                    let scrobble_item = crate::core::scrobbler::ScrobbleItem {
+                        artist: track_clone.artist_names(),
+                        track: track_clone.title.clone(),
+                        album: track_clone.albums.first().map(|a| a.title_or_default().to_string()),
+                        timestamp: started_at,
+                        duration_secs: Some((track_clone.duration_ms / 1000) as u32),
+                    };
+
+                    tokio::spawn(async move {
+                        match client.scrobble_batch(&sk, &[scrobble_item.clone()]).await {
+                            Ok(_) => {
+                                let _ = event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::Scrobbled));
+                                // После успешного скроббла текущего трека триггерим досылку офлайн-очереди
+                                let _ = self_cmd.send(PlayerCommand::FlushLastFmQueue);
+                            }
+                            Err(crate::core::scrobbler::ScrobbleError::AuthRevoked { .. }) => {
+                                let _ = event_tx.send(PlayerEvent::LastFmStatusChanged(LastFmTrackState::Error("Сессия Last.fm отозвана".to_string())));
+                            }
+                            Err(e) => {
+                                eprintln!("Last.fm scrobble failed (saving to queue): {e}");
+                                crate::core::config::save_failed_scrobble(scrobble_item);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn flush_scrobbles_queue(&mut self) {
+        if !self.lastfm_enabled || self.lastfm_client.is_none() || self.lastfm_session_key.is_none() {
+            return;
+        }
+        let pending = crate::core::config::load_pending_scrobbles();
+        if pending.is_empty() {
+            return;
+        }
+        let client = self.lastfm_client.clone().unwrap();
+        let sk = self.lastfm_session_key.clone().unwrap();
+        tokio::spawn(async move {
+            match client.scrobble_batch(&sk, &pending).await {
+                Ok(count) => {
+                    crate::core::config::remove_scrobbled_items(count);
+                }
+                Err(e) => {
+                    eprintln!("Failed to flush offline scrobbles queue: {e}");
+                }
+            }
         });
     }
 
@@ -1438,6 +1757,7 @@ impl PlayerService {
         self.broadcast_queue_state();
         self.played_seconds = 0.0;
         self.pending_seek_on_start = None;
+        self.reset_scrobble_tracker(&track);
 
         let dur = if track.duration_ms > 0 {
             Duration::from_millis(track.duration_ms)
@@ -1700,6 +2020,9 @@ impl PlayerService {
         match event {
             AudioEvent::PlaybackStarted { .. } => {
                 self.is_playing = true;
+                if let Some(tr) = self.scrobble_tracker.as_mut() {
+                    tr.last_resume_instant = Some(Instant::now());
+                }
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: true,
                 });
@@ -1710,6 +2033,11 @@ impl PlayerService {
             }
             AudioEvent::PlaybackPaused => {
                 self.is_playing = false;
+                if let Some(tr) = self.scrobble_tracker.as_mut() {
+                    if let Some(last) = tr.last_resume_instant.take() {
+                        tr.accumulated_duration += last.elapsed();
+                    }
+                }
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
                 });
@@ -1717,6 +2045,9 @@ impl PlayerService {
             }
             AudioEvent::PlaybackResumed => {
                 self.is_playing = true;
+                if let Some(tr) = self.scrobble_tracker.as_mut() {
+                    tr.last_resume_instant = Some(Instant::now());
+                }
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: true,
                 });
@@ -1764,6 +2095,7 @@ impl PlayerService {
             }
             AudioEvent::PositionUpdated(pos) => {
                 self.played_seconds = pos.as_secs_f64();
+                self.update_scrobble_tracker_tick();
                 let _ = self.event_tx.send(PlayerEvent::PositionUpdated(pos));
 
                 let should_save = match self.last_config_save_time {

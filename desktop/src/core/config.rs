@@ -17,6 +17,28 @@ pub struct AppConfig {
     /// Треки текущей коллекции/плейлиста (если играл плейлист)
     #[serde(default)]
     pub last_playlist_tracks: Option<Vec<Track>>,
+    /// Включен ли скробблинг в Last.fm
+    #[serde(default)]
+    pub lastfm_enabled: bool,
+    /// Сессионный ключ Last.fm (sk)
+    #[serde(default)]
+    pub lastfm_session_key: Option<String>,
+    /// Имя пользователя Last.fm
+    #[serde(default)]
+    pub lastfm_username: Option<String>,
+    /// Пользовательский API ключ Last.fm (если переопределен)
+    #[serde(default)]
+    pub lastfm_api_key: Option<String>,
+    /// Пользовательский Shared Secret Last.fm (если переопределен)
+    #[serde(default)]
+    pub lastfm_api_secret: Option<String>,
+    /// Показывать ли индикатор Last.fm в нижней панели плеера
+    #[serde(default = "default_true")]
+    pub lastfm_show_bar_icon: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -26,6 +48,12 @@ impl Default for AppConfig {
             last_track: None,
             last_position_secs: None,
             last_playlist_tracks: None,
+            lastfm_enabled: false,
+            lastfm_session_key: None,
+            lastfm_username: None,
+            lastfm_api_key: None,
+            lastfm_api_secret: None,
+            lastfm_show_bar_icon: true,
         }
     }
 }
@@ -53,6 +81,7 @@ pub fn load_config() -> AppConfig {
         last_track: None,
         last_position_secs: None,
         last_playlist_tracks: None,
+        ..Default::default()
     };
     save_config(&initial_config);
     initial_config
@@ -264,6 +293,134 @@ pub fn open_in_explorer(path: &std::path::Path) {
     }
 }
 
+/// Путь к файлу очереди офлайн-скробблов Last.fm
+pub fn get_scrobbles_queue_path() -> PathBuf {
+    crate::core::auth::get_app_dir().join("scrobbles_queue.json")
+}
+
+/// Загружает API-ключ и секрет Last.fm (AppConfig -> переменные окружения -> .env)
+pub fn get_lastfm_credentials(config: &AppConfig) -> Option<(String, String)> {
+    if let (Some(k), Some(s)) = (&config.lastfm_api_key, &config.lastfm_api_secret) {
+        if !k.trim().is_empty() && !s.trim().is_empty() {
+            return Some((k.trim().to_string(), s.trim().to_string()));
+        }
+    }
+
+    if let (Ok(k), Ok(s)) = (std::env::var("LASTFM_API_KEY"), std::env::var("LASTFM_SHARED_SECRET")) {
+        if !k.trim().is_empty() && !s.trim().is_empty() {
+            return Some((k.trim().to_string(), s.trim().to_string()));
+        }
+    }
+
+    // Проверяем наличие .env файла в текущей папке или в корне проекта
+    for env_path in [
+        std::path::PathBuf::from(".env"),
+        std::path::PathBuf::from("../.env"),
+        get_downloads_dir().parent().map(|p| p.join(".env")).unwrap_or_default(),
+    ] {
+        if env_path.exists() {
+            if let Ok(content) = fs::read_to_string(&env_path) {
+                let mut k = None;
+                let mut s = None;
+                for line in content.lines() {
+                    let line = line.trim();
+                    if let Some(val) = line.strip_prefix("LASTFM_API_KEY=") {
+                        k = Some(val.trim().trim_matches('"').to_string());
+                    } else if let Some(val) = line.strip_prefix("LASTFM_SHARED_SECRET=") {
+                        s = Some(val.trim().trim_matches('"').to_string());
+                    }
+                }
+                if let (Some(k), Some(s)) = (k, s) {
+                    if !k.is_empty() && !s.is_empty() {
+                        return Some((k, s));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub const MAX_SCROBBLES_QUEUE_SIZE: usize = 500;
+pub const MAX_SCROBBLE_AGE_SECS: u64 = 14 * 86400; // 14 дней
+
+/// Сохраняет неотправленный скроббл в локальную очередь
+pub fn save_failed_scrobble(item: crate::core::scrobbler::ScrobbleItem) {
+    let mut items = load_pending_scrobbles();
+    items.retain(|it| it != &item);
+    items.push(item);
+
+    // Ограничиваем очередь 500 элементами (FIFO)
+    if items.len() > MAX_SCROBBLES_QUEUE_SIZE {
+        let drain_count = items.len() - MAX_SCROBBLES_QUEUE_SIZE;
+        items.drain(0..drain_count);
+    }
+
+    let path = get_scrobbles_queue_path();
+    if let Ok(json) = serde_json::to_string_pretty(&items) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Загружает ожидающие скробблы из очереди с автоматической очисткой устаревших (>14 дней)
+pub fn load_pending_scrobbles() -> Vec<crate::core::scrobbler::ScrobbleItem> {
+    let path = get_scrobbles_queue_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(mut items) = serde_json::from_str::<Vec<crate::core::scrobbler::ScrobbleItem>>(&content) else {
+        return Vec::new();
+    };
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let initial_len = items.len();
+    if now_unix > MAX_SCROBBLE_AGE_SECS {
+        let min_timestamp = now_unix - MAX_SCROBBLE_AGE_SECS;
+        items.retain(|it| it.timestamp >= min_timestamp);
+    }
+
+    if items.len() != initial_len {
+        let _ = serde_json::to_string_pretty(&items).map(|json| fs::write(&path, json));
+    }
+
+    items
+}
+
+/// Удаляет успешно отправленные элементы из очереди
+pub fn remove_scrobbled_items(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut items = load_pending_scrobbles();
+    if items.is_empty() {
+        return;
+    }
+    let drain_cnt = count.min(items.len());
+    items.drain(0..drain_cnt);
+
+    let path = get_scrobbles_queue_path();
+    if items.is_empty() {
+        let _ = fs::remove_file(path);
+    } else if let Ok(json) = serde_json::to_string_pretty(&items) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Очищает всю очередь скробблов
+pub fn clear_pending_scrobbles() {
+    let path = get_scrobbles_queue_path();
+    let _ = fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +438,7 @@ mod tests {
             last_track: None,
             last_position_secs: Some(45.5),
             last_playlist_tracks: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: AppConfig = serde_json::from_str(&json).unwrap();
@@ -302,5 +460,26 @@ mod tests {
         let dir = get_downloads_dir();
         assert!(dir.exists(), "Downloads dir should be created");
         assert!(dir.is_dir(), "Downloads dir should be a directory");
+    }
+
+    #[test]
+    fn test_lastfm_config_backwards_compatible() {
+        // Старый json без полей Last.fm
+        let old_json = r#"{"volume": 0.75}"#;
+        let loaded: AppConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(loaded.volume, 0.75);
+        assert!(!loaded.lastfm_enabled);
+        assert!(loaded.lastfm_session_key.is_none());
+        assert!(loaded.lastfm_show_bar_icon);
+    }
+
+    #[test]
+    fn test_lastfm_credentials_loaded() {
+        let cfg = AppConfig::default();
+        let creds = get_lastfm_credentials(&cfg);
+        assert!(creds.is_some(), "Credentials should be loaded from .env");
+        let (k, s) = creds.unwrap();
+        assert_eq!(k.len(), 32);
+        assert_eq!(s.len(), 32);
     }
 }

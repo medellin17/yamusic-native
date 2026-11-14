@@ -16,6 +16,7 @@
 - `desktop/src/core/api/` — клиент API Яндекс Музыки (Моя Волна, «Мне нравится», пользовательские плейлисты, лайки, MD5-подпись аудиопотока)
 - `desktop/src/core/audio/` — аудиодвижок `rodio` (WASAPI) и сервис `PlayerService` (упреждающий pre-buffering треков, режимы `Wave` / `Collection`, seek)
 - `desktop/src/core/auth/` — парсинг OAuth-токена и начальной громкости `ymPlayerVolume` из LevelDB Яндекс Музыки
+- `desktop/src/core/scrobbler/` — интеграция с Last.fm API (Web Auth 2.0, локальный callback-сервер на 127.0.0.1:40123, Now Playing, скробблинг, офлайн-буфер)
 - `desktop/src/core/config.rs` — персистентная конфигурация (`%APPDATA%\yamusic-desktop\config.json`)
 - `desktop/src/ui/` — гибридный GUI на `eframe`: полноценное окно плеера (`WindowMode::Full`) + бесшовный режим прозрачного Always-On-Top мини-плеера (`WindowMode::Hud`, кнопка `🗗 HUD` / `F11`), асинхронный `ImageCache`
 - `hud/src/` — автономный WinRT SMTC оверлей для управления внешними системными плеерами

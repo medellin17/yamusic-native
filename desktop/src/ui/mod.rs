@@ -256,6 +256,13 @@ pub struct DesktopApp {
     tray: Option<crate::core::tray::TrayService>,
     #[cfg(target_os = "windows")]
     app_hwnd: Option<isize>,
+
+    // Last.fm интеграция
+    app_config: crate::core::config::AppConfig,
+    lastfm_state: crate::core::scrobbler::LastFmTrackState,
+    lastfm_auth_pending: bool,
+    lastfm_auth_token: Option<String>,
+    lastfm_auth_url: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -508,6 +515,13 @@ impl DesktopApp {
 
         let (smtc_cover_tx, smtc_cover_rx) = std::sync::mpsc::channel();
 
+        let app_config = crate::core::config::load_config();
+        let lastfm_state = if app_config.lastfm_enabled {
+            crate::core::scrobbler::LastFmTrackState::Idle
+        } else {
+            crate::core::scrobbler::LastFmTrackState::Disabled
+        };
+
         Self {
             player_cmd_tx,
             player_event_rx,
@@ -602,6 +616,12 @@ impl DesktopApp {
             tray: None,
             #[cfg(target_os = "windows")]
             app_hwnd: None,
+
+            app_config,
+            lastfm_state,
+            lastfm_auth_pending: false,
+            lastfm_auth_token: None,
+            lastfm_auth_url: None,
         }
     }
 
@@ -2002,12 +2022,30 @@ impl eframe::App for DesktopApp {
                     self.repeat_mode = repeat_mode;
                 }
                 PlayerEvent::StatusChanged(status) => {
+                    if status.contains("Last.fm") {
+                        self.lastfm_auth_pending = false;
+                        self.lastfm_auth_token = None;
+                        self.lastfm_auth_url = None;
+                        self.app_config = crate::core::config::load_config();
+                    }
                     self.status_text = status;
+                }
+                PlayerEvent::LastFmStatusChanged(st) => {
+                    self.lastfm_state = st;
+                }
+                PlayerEvent::LastFmAuthStarted { token, auth_url } => {
+                    self.lastfm_auth_pending = true;
+                    self.lastfm_auth_token = Some(token);
+                    self.lastfm_auth_url = Some(auth_url);
+                    self.status_text = "Last.fm: подтвердите авторизацию в браузере...".to_string();
                 }
                 PlayerEvent::TrackDownloaded { track, file_path: _ } => {
                     self.status_text = format!("✓ Скачан: {} — {}", track.artist_names(), track.title);
                 }
                 PlayerEvent::Error(err) => {
+                    if err.contains("Last.fm") {
+                        self.lastfm_auth_pending = false;
+                    }
                     self.status_text = format!("Ошибка: {err}");
                     self.is_loading_details = false;
                     self.is_searching = false;
@@ -2510,6 +2548,51 @@ impl eframe::App for DesktopApp {
                                         if dl_resp.on_hover_text("Скачать трек на компьютер (downloads/)").clicked() {
                                             self.status_text = format!("Скачивание: {}...", track.title);
                                             let _ = self.player_cmd_tx.send(PlayerCommand::DownloadTrack(track.clone()));
+                                        }
+                                    }
+
+                                    if self.app_config.lastfm_show_bar_icon && self.app_config.lastfm_enabled {
+                                        let (fm_icon, fm_color, fm_bg, fm_tt) = match &self.lastfm_state {
+                                            crate::core::scrobbler::LastFmTrackState::Disabled => {
+                                                ("fm", Color32::from_rgb(110, 115, 125), Color32::TRANSPARENT, "Last.fm: Отключено".to_string())
+                                            }
+                                            crate::core::scrobbler::LastFmTrackState::Idle => {
+                                                ("fm", Color32::from_rgb(160, 165, 180), Color32::from_rgba_unmultiplied(255, 255, 255, 12), "Last.fm: Ожидание порога скробблинга (50% длительности)".to_string())
+                                            }
+                                            crate::core::scrobbler::LastFmTrackState::NowPlaying => {
+                                                ("fm", Color32::WHITE, Color32::from_rgb(213, 16, 7), "Last.fm: Сейчас играет (Now Playing отправлен)".to_string())
+                                            }
+                                            crate::core::scrobbler::LastFmTrackState::Scrobbled => {
+                                                ("✓fm", Color32::from_rgb(120, 240, 120), Color32::from_rgba_unmultiplied(100, 220, 100, 30), "Last.fm: Трек успешно заскробблен!".to_string())
+                                            }
+                                            crate::core::scrobbler::LastFmTrackState::Error(err) => {
+                                                ("!fm", Color32::from_rgb(255, 100, 100), Color32::from_rgba_unmultiplied(255, 80, 80, 30), format!("Last.fm: {err}"))
+                                            }
+                                        };
+
+                                        let fm_btn = egui::Button::new(
+                                            egui::RichText::new(fm_icon)
+                                                .font(FontId::monospace(10.5))
+                                                .color(fm_color)
+                                                .strong(),
+                                        )
+                                        .fill(fm_bg)
+                                        .rounding(Rounding::same(4.0))
+                                        .min_size(Vec2::new(22.0, 16.0));
+
+                                        let resp = ui.add(fm_btn).on_hover_text(fm_tt);
+                                        if resp.clicked() {
+                                            if let Some(user) = &self.app_config.lastfm_username {
+                                                let user_url = format!("https://www.last.fm/user/{}", user);
+                                                #[cfg(target_os = "windows")]
+                                                {
+                                                    let _ = std::process::Command::new("rundll32")
+                                                        .args(["url.dll,FileProtocolHandler", &user_url])
+                                                        .spawn();
+                                                }
+                                            } else {
+                                                self.switch_tab(Tab::Settings);
+                                            }
                                         }
                                     }
                                 }
@@ -5652,6 +5735,161 @@ impl eframe::App for DesktopApp {
                                             egui::RichText::new("• Системный трей: сворачивание на [X] при активном воспроизведении\n• Всплывающие уведомления: показ названия трека при смене в фоне\n• Windows SMTC: управление через мультимедийные клавиши и Bluetooth")
                                                 .font(FontId::proportional(12.0))
                                                 .color(Color32::from_rgb(170, 175, 190)),
+                                        );
+                                    });
+
+                                    ui.add_space(16.0);
+
+                                    // Блок: Скробблинг Last.fm
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("📻 Скробблинг Last.fm")
+                                                    .font(FontId::proportional(15.0))
+                                                    .color(Color32::from_rgb(213, 16, 7))
+                                                    .strong(),
+                                            );
+                                            if self.app_config.lastfm_session_key.is_some() {
+                                                let st_badge = match &self.lastfm_state {
+                                                    crate::core::scrobbler::LastFmTrackState::Idle => {
+                                                        egui::RichText::new("● Готов").color(Color32::from_rgb(140, 200, 140)).font(FontId::proportional(11.0))
+                                                    }
+                                                    crate::core::scrobbler::LastFmTrackState::NowPlaying => {
+                                                        egui::RichText::new("▶ Играет (Now Playing)").color(Color32::from_rgb(213, 16, 7)).font(FontId::proportional(11.0)).strong()
+                                                    }
+                                                    crate::core::scrobbler::LastFmTrackState::Scrobbled => {
+                                                        egui::RichText::new("✓ Заскробблен").color(Color32::from_rgb(100, 220, 100)).font(FontId::proportional(11.0)).strong()
+                                                    }
+                                                    crate::core::scrobbler::LastFmTrackState::Error(e) => {
+                                                        egui::RichText::new(format!("⚠ {}", e)).color(Color32::from_rgb(255, 120, 100)).font(FontId::proportional(11.0))
+                                                    }
+                                                    crate::core::scrobbler::LastFmTrackState::Disabled => {
+                                                        egui::RichText::new("○ Отключен").color(Color32::from_rgb(140, 145, 160)).font(FontId::proportional(11.0))
+                                                    }
+                                                };
+                                                ui.label(st_badge);
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+
+                                        let mut enabled = self.app_config.lastfm_enabled;
+                                        if ui.checkbox(&mut enabled, "Включить автоматический скробблинг треков в Last.fm").changed() {
+                                            self.app_config.lastfm_enabled = enabled;
+                                            crate::core::config::save_config(&self.app_config);
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::SetLastFmEnabled(enabled));
+                                        }
+
+                                        let mut show_icon = self.app_config.lastfm_show_bar_icon;
+                                        if ui.checkbox(&mut show_icon, "Показывать значок Last.fm в нижней панели плеера").changed() {
+                                            self.app_config.lastfm_show_bar_icon = show_icon;
+                                            crate::core::config::save_config(&self.app_config);
+                                        }
+
+                                        ui.add_space(8.0);
+
+                                        let maybe_username = self.app_config.lastfm_username.clone();
+                                        if let Some(username) = &maybe_username {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Подключенный аккаунт:")
+                                                        .font(FontId::proportional(12.5))
+                                                        .color(Color32::from_rgb(170, 175, 190)),
+                                                );
+                                                let profile_url = format!("https://www.last.fm/user/{}", username);
+                                                let link = egui::Hyperlink::from_label_and_url(
+                                                    egui::RichText::new(format!("@{}", username))
+                                                        .font(FontId::proportional(13.0))
+                                                        .color(Color32::from_rgb(255, 204, 0))
+                                                        .strong(),
+                                                    &profile_url,
+                                                );
+                                                ui.add(link).on_hover_text("Открыть профиль на Last.fm");
+
+                                                ui.add_space(12.0);
+
+                                                let logout_btn = egui::Button::new(
+                                                    egui::RichText::new("🚪 Выйти")
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(Color32::from_rgb(255, 120, 120)),
+                                                )
+                                                .fill(Color32::from_rgba_unmultiplied(255, 60, 60, 25))
+                                                .rounding(Rounding::same(5.0));
+
+                                                if ui.add(logout_btn).on_hover_text("Отвязать сессию Last.fm").clicked() {
+                                                    self.app_config.lastfm_session_key = None;
+                                                    self.app_config.lastfm_username = None;
+                                                    self.app_config.lastfm_enabled = false;
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::LogoutLastFm);
+                                                }
+                                            });
+
+                                            ui.add_space(6.0);
+
+                                            let pending = crate::core::config::load_pending_scrobbles();
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Офлайн-буфер: {} треков в очереди", pending.len()))
+                                                        .font(FontId::proportional(12.0))
+                                                        .color(Color32::from_rgb(150, 155, 170)),
+                                                );
+
+                                                if !pending.is_empty() {
+                                                    ui.add_space(8.0);
+                                                    if ui.button("🔄 Отправить сейчас").on_hover_text("Попробовать отправить накопленные треки на Last.fm").clicked() {
+                                                        let _ = self.player_cmd_tx.send(PlayerCommand::FlushLastFmQueue);
+                                                    }
+                                                    if ui.button("🗑️ Очистить").on_hover_text("Очистить сохраненную очередь").clicked() {
+                                                        crate::core::config::clear_pending_scrobbles();
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                let connect_btn = egui::Button::new(
+                                                    egui::RichText::new("🔗 Подключить Last.fm")
+                                                        .font(FontId::proportional(13.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(Color32::from_rgb(213, 16, 7))
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(170.0, 30.0));
+
+                                                if ui.add(connect_btn).on_hover_text("Открыть браузер для подтверждения доступа к аккаунту Last.fm").clicked() {
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::StartLastFmAuth);
+                                                }
+
+                                                if self.lastfm_auth_pending {
+                                                    ui.add_space(8.0);
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        egui::RichText::new("Ожидание в браузере...")
+                                                            .font(FontId::proportional(12.0))
+                                                            .color(Color32::from_rgb(255, 204, 0)),
+                                                    );
+
+                                                    if let Some(token) = &self.lastfm_auth_token {
+                                                        let t_clone = token.clone();
+                                                        if ui.button("✓ Проверить вручную").on_hover_text("Если вы уже нажали 'Yes, allow access' в браузере").clicked() {
+                                                            let _ = self.player_cmd_tx.send(PlayerCommand::VerifyLastFmToken(t_clone));
+                                                        }
+                                                    }
+
+                                                    if ui.button("Отмена").clicked() {
+                                                        self.lastfm_auth_pending = false;
+                                                        self.lastfm_auth_token = None;
+                                                        self.lastfm_auth_url = None;
+                                                    }
+                                                }
+                                            });
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new("• Стандарт Last.fm: Now Playing отправляется через 3.5 сек; скроббл засчитывается при 50% трека (или 240 сек)\n• Офлайн-кэш: при обрыве сети треки сохраняются локально (до 500) и автоматически досылаются при следующем воспроизведении\n• Учёт реального времени: перемотка вперед (seek) не накручивает время прослушивания")
+                                                .font(FontId::proportional(11.5))
+                                                .color(Color32::from_rgb(140, 145, 160)),
                                         );
                                     });
 
