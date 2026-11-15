@@ -1902,6 +1902,7 @@ impl eframe::App for DesktopApp {
             match crate::core::smtc::SmtcService::new(None, self.player_cmd_tx.clone()) {
                 Ok(mut smtc) => {
                     println!("[OK] Linux MPRIS (D-Bus) медиаконтроллер успешно подключен.");
+                    smtc.set_volume(self.volume);
                     if let Some(track) = &self.current_track {
                         smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
                         smtc.set_playback(self.is_playing, self.position);
@@ -2019,6 +2020,9 @@ impl eframe::App for DesktopApp {
                 }
                 PlayerEvent::VolumeChanged(v) => {
                     self.volume = v;
+                    if let Some(smtc) = &mut self.smtc {
+                        smtc.set_volume(v);
+                    }
                 }
                 PlayerEvent::UserPlaylistsLoaded(playlists) => {
                     self.user_playlists = playlists;

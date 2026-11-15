@@ -82,6 +82,10 @@ impl SmtcService {
                     MediaControlEvent::Raise => {
                         // Запрос фокуса окна приложения
                     }
+                    MediaControlEvent::SetVolume(vol) => {
+                        let clamped = (vol as f32).clamp(0.0, 1.0);
+                        let _ = tx.send(PlayerCommand::SetVolume(clamped));
+                    }
                     _ => {}
                 }
             })
@@ -207,5 +211,10 @@ impl SmtcService {
             self.last_position_update = Instant::now();
             self.set_playback(is_playing, position);
         }
+    }
+
+    /// Синхронизирует текущую громкость в системный контроллер (MPRIS)
+    pub fn set_volume(&mut self, volume: f32) {
+        let _ = self.controls.set_volume(volume as f64);
     }
 }
