@@ -46,6 +46,7 @@ pub fn run_desktop_app(
     };
 
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("yamusic")
         .with_inner_size([1040.0, 640.0])
         .with_min_inner_size([880.0, 500.0])
         .with_transparent(true)
@@ -58,6 +59,7 @@ pub fn run_desktop_app(
 
     let mut options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     options.multisampling = 0;
@@ -2189,34 +2191,37 @@ impl eframe::App for DesktopApp {
                 });
             }
 
-            // Фоновый поток GetAsyncKeyState (fallback для надежности)
-            let egui_ctx = ctx.clone();
-            let pending = self.pending_alt_nav.clone();
-            std::thread::spawn(move || {
-                let mut prev_left = false;
-                let mut prev_right = false;
-                loop {
-                    std::thread::sleep(Duration::from_millis(15));
-                    let fg = is_current_process_foreground();
-                    // VK_MENU (0x12), VK_LMENU (0xA4), VK_RMENU (0xA5)
-                    let alt = is_win_vk_down(0x12) || is_win_vk_down(0xA4) || is_win_vk_down(0xA5);
-                    // VK_LEFT (0x25), VK_NUMPAD4 (0x64), либо аппаратная клавиша VK_BROWSER_BACK (0xA6)
-                    let left = (alt && (is_win_vk_down(0x25) || is_win_vk_down(0x64))) || is_win_vk_down(0xA6);
-                    // VK_RIGHT (0x27), VK_NUMPAD6 (0x66), либо аппаратная клавиша VK_BROWSER_FORWARD (0xA7)
-                    let right = (alt && (is_win_vk_down(0x27) || is_win_vk_down(0x66))) || is_win_vk_down(0xA7);
-                    if fg {
-                        if left && !prev_left {
-                            pending.store(1, std::sync::atomic::Ordering::SeqCst);
-                            egui_ctx.request_repaint();
-                        } else if right && !prev_right {
-                            pending.store(2, std::sync::atomic::Ordering::SeqCst);
-                            egui_ctx.request_repaint();
+            #[cfg(target_os = "windows")]
+            {
+                // Фоновый поток GetAsyncKeyState (fallback для надежности на Windows)
+                let egui_ctx = ctx.clone();
+                let pending = self.pending_alt_nav.clone();
+                std::thread::spawn(move || {
+                    let mut prev_left = false;
+                    let mut prev_right = false;
+                    loop {
+                        std::thread::sleep(Duration::from_millis(15));
+                        let fg = is_current_process_foreground();
+                        // VK_MENU (0x12), VK_LMENU (0xA4), VK_RMENU (0xA5)
+                        let alt = is_win_vk_down(0x12) || is_win_vk_down(0xA4) || is_win_vk_down(0xA5);
+                        // VK_LEFT (0x25), VK_NUMPAD4 (0x64), либо аппаратная клавиша VK_BROWSER_BACK (0xA6)
+                        let left = (alt && (is_win_vk_down(0x25) || is_win_vk_down(0x64))) || is_win_vk_down(0xA6);
+                        // VK_RIGHT (0x27), VK_NUMPAD6 (0x66), либо аппаратная клавиша VK_BROWSER_FORWARD (0xA7)
+                        let right = (alt && (is_win_vk_down(0x27) || is_win_vk_down(0x66))) || is_win_vk_down(0xA7);
+                        if fg {
+                            if left && !prev_left {
+                                pending.store(1, std::sync::atomic::Ordering::SeqCst);
+                                egui_ctx.request_repaint();
+                            } else if right && !prev_right {
+                                pending.store(2, std::sync::atomic::Ordering::SeqCst);
+                                egui_ctx.request_repaint();
+                            }
                         }
+                        prev_left = left;
+                        prev_right = right;
                     }
-                    prev_left = left;
-                    prev_right = right;
-                }
-            });
+                });
+            }
         }
 
         // Глобальные горячие клавиши и боковые кнопки мыши (Назад/Вперёд, Space, Ctrl+F, перемотка)
@@ -2373,9 +2378,12 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Запрашиваем перерисовку во время воспроизведения для плавного таймлайна
+        // Запрашиваем перерисовку: каждые 100мс во время воспроизведения для плавного таймлайна,
+        // либо раз в 1 сек в фоне/паузе для своевременного ответа на ping композитора Wayland
         if self.is_playing {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         if self.window_mode == WindowMode::Hud {

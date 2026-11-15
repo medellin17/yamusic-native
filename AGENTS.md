@@ -2,24 +2,27 @@
 
 ## Стек
 - Язык: Rust 2021 (Cargo Workspace: `hud`, `desktop`) — [`Cargo.toml`](Cargo.toml)
-- Рантайм: Windows 10/11 x64 (WinRT + WASAPI)
-- Ключевые зависимости: `eframe` (v0.29, egui), `rodio` (v0.20 + `symphonia`), `reqwest` (v0.12, `rustls-tls`), `tokio` (v1.40), `image` (v0.25), `windows` (v0.58)
+- Рантайм: Кроссплатформенный (Windows 10/11 x64 + Linux x86_64 Wayland/X11)
+  - Windows: WinRT SMTC + WASAPI
+  - Linux: Wayland/X11 (`eframe/glow`) + PipeWire/ALSA (`rodio`) + MPRIS D-Bus (`souvlaki` + `use_zbus`)
+- Ключевые зависимости: `eframe` (v0.29, egui), `rodio` (v0.20 + `symphonia`), `reqwest` (v0.12, `rustls-tls`), `tokio` (v1.40), `image` (v0.25), `souvlaki` (v0.8.3)
 
 ## Команды
-- Сборка всего воркспейса: `cargo build --workspace`
+- Сборка всего воркспейса: `cargo build --workspace` (на Linux по умолчанию собирает `desktop` через `default-members`)
 - Проверка типов / линт: `cargo check --workspace`
 - Тесты: `cargo test --workspace`
-- Запуск нативного десктопного плеера (со встроенным режимом HUD): `cargo run -p yamusic-desktop`
-- Запуск автономного SMTC-виджета: `cargo run -p yamusic-hud`
+- Запуск нативного десктопного плеера: `cargo run -p yamusic-desktop`
+- Запуск автономного SMTC-виджета (Windows-only): `cargo run -p yamusic-hud`
 
 ## Структура
 - `desktop/src/core/api/` — клиент API Яндекс Музыки (Моя Волна, «Мне нравится», пользовательские плейлисты, лайки, MD5-подпись аудиопотока)
-- `desktop/src/core/audio/` — аудиодвижок `rodio` (WASAPI) и сервис `PlayerService` (упреждающий pre-buffering треков, режимы `Wave` / `Collection`, seek)
-- `desktop/src/core/auth/` — парсинг OAuth-токена и начальной громкости `ymPlayerVolume` из LevelDB Яндекс Музыки
+- `desktop/src/core/audio/` — аудиодвижок `rodio` (WASAPI на Windows / PipeWire на Linux) и сервис `PlayerService` (упреждающий pre-buffering треков, режимы `Wave` / `Collection`, seek)
+- `desktop/src/core/auth/` — извлечение токена из LevelDB и хранилище токена (%APPDATA% на Windows, `~/.config/` на Linux)
+- `desktop/src/core/smtc/` — аппаратные медиаконтролы (Windows SMTC / Linux MPRIS через D-Bus)
 - `desktop/src/core/scrobbler/` — интеграция с Last.fm API (Web Auth 2.0, локальный callback-сервер на 127.0.0.1:40123, Now Playing, скробблинг, офлайн-буфер)
-- `desktop/src/core/config.rs` — персистентная конфигурация (`%APPDATA%\yamusic-desktop\config.json`)
+- `desktop/src/core/config.rs` — персистентная конфигурация (`config.json`)
 - `desktop/src/ui/` — гибридный GUI на `eframe`: полноценное окно плеера (`WindowMode::Full`) + бесшовный режим прозрачного Always-On-Top мини-плеера (`WindowMode::Hud`, кнопка `🗗 HUD` / `F11`), асинхронный `ImageCache`
-- `hud/src/` — автономный WinRT SMTC оверлей для управления внешними системными плеерами
+- `hud/src/` — автономный WinRT SMTC оверлей под Windows для управления внешними плеерами
 - `.context/` — отчёты ревью планов и верификации кода (`PLAN_REVIEW.md`)
 
 ## Правила проекта
@@ -27,5 +30,6 @@
 - Никаких внешних C/OpenSSL зависимостей: сеть работает через `rustls-tls`, декодирование через pure-Rust `symphonia`.
 - Потокобезопасность и 60 FPS: сетевой ввод-вывод, декодирование аудио и распаковка обложек изолированы от UI-потока `eframe`; списки треков рендерятся строго через виртуализацию `show_rows`.
 - Никаких утечек токена: токен аккаунта используется исключительно локально и никогда не выводится в лог или UI без маскирования (`y0__w...gmpP`).
+- Кроссплатформенность: пути к конфигам через `get_app_dir()` (XDG на Linux, APPDATA на Windows); Windows-онли API изолируются через `#[cfg(windows)]`.
 
 ## Документация проекта: см. [INDEX.md](INDEX.md)
