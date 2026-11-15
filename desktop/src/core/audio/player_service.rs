@@ -425,6 +425,12 @@ impl PlayerService {
     }
 
     async fn run(&mut self) {
+        if self.lastfm_enabled && self.lastfm_session_key.is_some() && self.lastfm_client.is_none() {
+            let _ = self.event_tx.send(PlayerEvent::LastFmStatusChanged(
+                LastFmTrackState::Error("Ключи API не найдены".to_string()),
+            ));
+        }
+
         loop {
             tokio::select! {
                 Some(cmd) = self.cmd_rx.recv() => {
@@ -1375,12 +1381,17 @@ impl PlayerService {
                 cfg.lastfm_session_key = Some(session_key);
                 cfg.lastfm_username = Some(username.clone());
                 cfg.lastfm_enabled = true;
-                crate::core::config::save_config(&cfg);
 
-                if self.lastfm_client.is_none() {
-                    self.lastfm_client = crate::core::config::get_lastfm_credentials(&cfg)
-                        .map(|(k, s)| crate::core::scrobbler::LastFmClient::new(k, s));
+                if let Some((k, s)) = crate::core::config::get_lastfm_credentials(&cfg) {
+                    if cfg.lastfm_api_key.is_none() || cfg.lastfm_api_secret.is_none() {
+                        cfg.lastfm_api_key = Some(k.clone());
+                        cfg.lastfm_api_secret = Some(s.clone());
+                    }
+                    if self.lastfm_client.is_none() {
+                        self.lastfm_client = Some(crate::core::scrobbler::LastFmClient::new(k, s));
+                    }
                 }
+                crate::core::config::save_config(&cfg);
 
                 self.lastfm_enabled = true;
                 self.flush_scrobbles_queue();
@@ -1507,8 +1518,17 @@ impl PlayerService {
     }
 
     fn update_scrobble_tracker_tick(&mut self) {
-        if !self.lastfm_enabled || self.lastfm_client.is_none() || self.lastfm_session_key.is_none() {
+        if !self.lastfm_enabled || self.lastfm_session_key.is_none() {
             return;
+        }
+
+        if self.lastfm_client.is_none() {
+            let cfg = crate::core::config::load_config();
+            if let Some((k, s)) = crate::core::config::get_lastfm_credentials(&cfg) {
+                self.lastfm_client = Some(crate::core::scrobbler::LastFmClient::new(k, s));
+            } else {
+                return;
+            }
         }
 
         let Some(tracker) = self.scrobble_tracker.as_mut() else {
@@ -2072,6 +2092,9 @@ impl PlayerService {
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
                 });
+
+                // Гарантированная финальная проверка скробблинга при естественном окончании трека
+                self.update_scrobble_tracker_tick();
 
                 if let Some(current) = &self.current_track {
                     if let Some(api) = &self.api_client {

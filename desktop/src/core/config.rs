@@ -312,10 +312,11 @@ pub fn get_lastfm_credentials(config: &AppConfig) -> Option<(String, String)> {
         }
     }
 
-    // Проверяем наличие .env файла в текущей папке или в корне проекта
+    // Проверяем наличие .env файла в текущей папке, в корне проекта или в директории данных приложения
     for env_path in [
         std::path::PathBuf::from(".env"),
         std::path::PathBuf::from("../.env"),
+        crate::core::auth::get_app_dir().join(".env"),
         get_downloads_dir().parent().map(|p| p.join(".env")).unwrap_or_default(),
     ] {
         if env_path.exists() {
