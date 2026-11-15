@@ -363,7 +363,11 @@
   - На Linux пути соответствуют стандарту XDG: конфигурация и токен в `$XDG_CONFIG_HOME/yamusic-desktop/` (фоллбэк: `~/.config/yamusic-desktop/`).
 - **Медиа-контроллеры (SMTC vs MPRIS):**
   - На Windows интеграция выполняется через Windows SMTC (`souvlaki` с передачей `hwnd`).
-  - На Linux интеграция выполняется через стандарт **MPRIS (D-Bus)** (`souvlaki` с бэкендом `use_zbus`, `hwnd: None`). Плеер регистрирует `ru.yandex.desktop.music` и управляется системными виджетами панели (Waybar, Omarchy), `playerctl`, аппаратными клавишами клавиатуры и Bluetooth-гарнитурами.
+  - На Linux интеграция выполняется через стандарт **MPRIS (D-Bus)** (`souvlaki` с бэкендом `use_zbus`, `hwnd: None`). Плеер регистрирует имя `ru.yandex.desktop.music` и управляется системными виджетами панели (Waybar, Omarchy), аппаратными клавишами клавиатуры, Bluetooth-гарнитурами и утилитой `playerctl`.
+  - Поддерживается двустороннее управление громкостью: `MediaControlEvent::SetVolume(vol)` транслирует уровень в `PlayerService`, а изменение в UI/сервисе синхронизируется обратно через `controls.set_volume(volume)`.
+- **Графический стек Wayland / X11 (`eframe/glow`):**
+  - На Linux окно регистрируется с явным `app_id: "yamusic"`, совпадающим с именем системного ярлыка `yamusic.desktop`.
+  - В цикле событий `update()` при нахождении в фоне или на паузе форсируется таймер `ctx.request_repaint_after(1s)`. Это предотвращает ложные срабатывания ANR-детекторов Wayland композиторов (включая Hyprland `xdg_wm_base.ping/pong`), когда окно скрыто в scratchpad (`Super + Alt + S`) или на неактивном рабочем столе.
 - **Аудиовывод:**
   - Чистый pure-Rust аудиостек (`rodio` + `symphonia` декодеры) нативно выводит звук через WASAPI на Windows и через PipeWire/PulseAudio/ALSA на Linux через CPAL без дополнительных драйверов и трансляторов.
 

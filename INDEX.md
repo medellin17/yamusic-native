@@ -55,9 +55,9 @@ yamusic-hud/
         │   ├── auth/         # Локальная аутентификация
         │   ├── scrobbler/    # Last.fm Web Auth 2.0 (локальный callback-сервер), Now Playing, скробблинг, офлайн-буфер
         │   ├── api/          # Web API клиент, download-info, Rotor Моя Волна, тематические станции
-        │   ├── audio/        # Rodio worker (WASAPI), воспроизведение, pre-buffering
-        │   ├── smtc/         # Windows SMTC провайдер, мультимедиа-клавиши и Bluetooth
-        │   ├── tray/         # Системный трей Windows, глобальные хоткеи (RegisterHotKey), уведомления
+        │   ├── audio/        # Rodio worker (WASAPI/PipeWire), воспроизведение, pre-buffering
+        │   ├── smtc/         # Windows SMTC / Linux MPRIS (D-Bus) провайдер, мультимедиа-клавиши и Bluetooth
+        │   ├── tray/         # Системный трей Windows / хоткеи Wayland/playerctl, уведомления
         │   └── autostart.rs  # Автозапуск со стартом Windows через реестр HKCU
         └── ui/               # Нативный GUI (Хаб станций Моей Волны, Коллекция, Настройки, Хоткеи, Win32 Overlay)
 ```
