@@ -12,9 +12,9 @@
 <p align="center">
   <a href="#-почему-yamusic-native">Почему YaMusic</a> •
   <a href="#-ключевые-возможности">Возможности</a> •
+  <a href="#-архитектура-аудиопотока">Архитектура</a> •
   <a href="#-быстрый-старт">Быстрый старт</a> •
   <a href="#-горячие-клавиши">Горячие клавиши</a> •
-  <a href="#-архитектура">Архитектура</a> •
   <a href="#-дорожная-карта">Дорожная карта</a>
 </p>
 
@@ -44,57 +44,110 @@
 
 ## ✨ Ключевые возможности
 
-### 🌊 Моя Волна и умные рекомендации
-- **Бесконечный радиопоток:** адаптивные треки с мгновенной подстройкой под вкусы пользователя через Rotor API.
-- **Тематические станции:** фильтрация Волны по настроениям (*бодрое, спокойное, весёлое, грустное*), жанрам (*рок, рэп, поп, электроника, метал, инди*) и персональное радио по любому артисту.
-- **Главное и Чарты:** Топ-100 треков чарта (Россия / Весь мир) с динамикой позиций (▲/▼/―/★), числом слушателей и персональные умные плейлисты дня (*«Плейлист дня», «Премьера», «Дежавю», «Тайник»*).
+<div align="center">
 
-### ⚡ Высокопроизводительный Pure-Rust аудиодвижок
-- **Мгновенный старт:** прогрессивная потоковая буферизация (`ProgressiveStreamReader`) начинает воспроизведение уже через **300–450 мс** по первым 256 КБ аудиопотока.
-- **Zero-latency переключение:** упреждающий фоновый pre-buffering следующего трека гарантирует переключение с нулевой задержкой (0 мс).
-- **Прямой аудиовывод:** нативная интеграция с **WASAPI** на Windows и **PipeWire / PulseAudio / ALSA** на Linux через CPAL без прослоек.
-- **Hot Migration:** автоматическое бесшовное переключение звука на лету при подключении или отключении наушников, Bluetooth-гарнитур и колонок без паузы и прерывания трека.
+| 🌊 **Моя Волна & Рекомендации** | ⚡ **Pure-Rust Audio Core** |
+|:---|:---|
+| • **Адаптивный радиопоток:** бесконечная «Моя Волна» через Rotor API<br>• **Тематические станции:** фильтрация по настроениям, жанрам и артистам<br>• **Главное и Чарты:** Топ-100 с динамикой мест и умные плейлисты дня | • **Быстрый старт:** стриминг за **300–450 мс** (`ProgressiveStreamReader`)<br>• **Zero-latency:** упреждающий pre-buffering следующего трека (**0 мс**)<br>• **Hot Migration:** мгновенный перенос звука при смене наушников/колонок<br>• **Прямой вывод:** WASAPI на Windows, PipeWire/PulseAudio/ALSA на Linux |
+| 🪟 **Гибридный GUI & AOD HUD** | 🐧 **Глубокая интеграция с ОС** |
+| • **Полноразмерный плеер:** дискографии, альбомы, очередь (`Ctrl+Q`), поиск<br>• **Always-On-Display HUD:** плавающая стеклянная капсула по кнопке `🗗` или `F11`<br>• **Интерактивный скролл:** регулировка громкости колёсиком мыши над HUD | • **Linux:** стандарт MPRIS D-Bus (`ru.yandex.desktop.music`) + `playerctl`<br>• **Windows:** WinRT SMTC, сворачивание в трей, Toast-уведомления<br>• **Аппаратное управление:** мультимедиа-клавиши и Bluetooth-гарнитуры |
+| 📁 **Коллекция и Офлайн MP3** | 📻 **Скробблинг в Last.fm** |
+| • **Мгновенный кэш:** 1 400+ любимых треков отображаются за 2–5 мс<br>• **Управление плейлистами:** создание и редактирование через ПКМ в 1 клик<br>• **Экспорт в MP3:** zero-latency сохранение из памяти с ID3v2 и HD-обложкой | • **Web Auth 2.0:** авторизация через встроенный callback-сервер<br>• **Now Playing & Scrobble:** отметка на 50% трека с защитой от перемоток<br>• **Офлайн-буфер:** надежная очередь до 500 треков при сбоях сети |
 
-### 🪟 Два режима интерфейса в одном приложении
-- **Полноразмерный плеер:** хаб «Моя Волна», детальная дискография артистов, просмотр альбомов, поиск треков (`Ctrl + F`), двунаправленная очередь воспроизведения и история (`Ctrl + Q`).
-- **Always-On-Display HUD:** трансформация по кнопке `🗗 HUD` или клавише `F11` в парящую стеклянную капсулу `.craft-glass`. Регулировка громкости колёсиком мыши прямо над капсулой, светящийся индикатор и статус поверх всех окон.
+</div>
 
-### 🐧 Глубокая системная интеграция
-- **Linux:** полная поддержка протокола **MPRIS (D-Bus)** с управлением через системные виджеты (Waybar, Hyprland), утилиту `playerctl`, аппаратные медиаклавиши и Bluetooth-наушники. Двусторонняя синхронизация громкости (`SetVolume`), корректный Wayland `app_id: "yamusic"` и защита от ложных ANR-диалогов.
-- **Windows:** интеграция с **WinRT SMTC** (экран блокировки, системный медиа-оверлей), сворачивание в системный трей, Toast-уведомления при смене трека, автозапуск с Windows.
+---
 
-### 📁 Коллекция, Плейлисты и Офлайн MP3
-- **Мгновенная коллекция:** локальный дисковый кэш любимых треков (`liked_tracks.json`) отображает 1 400+ треков за 2–5 мс.
-- **Управление плейлистами:** создание пользовательских плейлистов, добавление и удаление треков в 1 клик через контекстное меню ПКМ с пакетной очисткой дубликатов на сервере.
-- **Сохранение в MP3:** экспорт любого трека в файл прямо из оперативной памяти без повторного сетевого скачивания, с внедрением ID3v2 тегов и обложек высокого разрешения.
+## 🏗️ Архитектура аудиопотока
+
+Приложение спроектировано для максимальной отзывчивости: тяжелый сетевой ввод-вывод и декодирование аудио изолированы от графического потока `eframe` (60 FPS), а воспроизведение начинается без ожидания полной загрузки файла.
+
+```mermaid
+flowchart TD
+    subgraph Cloud[" ☁️ Яндекс Музыка "]
+        API["Web & Rotor API"]
+        CDN["Аудио CDN (MP3 / AAC)"]
+    end
+
+    subgraph Core[" ⚡ Ядро плеера (Pure Rust) "]
+        ApiClient["API Client<br/>(OAuth, Rotor, Чарты, Плейлисты)"]
+        StreamReader["ProgressiveStreamReader<br/>(Воспроизведение за ~350 мс)"]
+        Decoder["Symphonia / Rodio<br/>(Zero-latency Pre-buffering)"]
+        PlayerService["PlayerService & State Machine"]
+    end
+
+    subgraph Output[" 🔊 Прямой аудиовывод "]
+        WASAPI["WASAPI (Windows)"]
+        PipeWire["PipeWire / PulseAudio / ALSA (Linux)"]
+    end
+
+    subgraph UI_Layer[" 🎨 Пользовательский интерфейс & Системные шины "]
+        FullUI["Десктопное окно<br/>(eframe / egui)"]
+        HudUI["Glass AOD HUD<br/>(Always-On-Top оверлей)"]
+        MediaBus["WinRT SMTC (Windows) / MPRIS D-Bus (Linux)"]
+        SystemKeys["Медиаклавиши / playerctl / Waybar"]
+    end
+
+    API --> ApiClient
+    CDN -->|Первые 256 КБ| StreamReader
+    StreamReader --> Decoder
+    ApiClient --> PlayerService
+    PlayerService --> Decoder
+    Decoder --> WASAPI
+    Decoder --> PipeWire
+    PlayerService <--> FullUI
+    PlayerService <--> HudUI
+    PlayerService <--> MediaBus
+    SystemKeys --> MediaBus
+```
 
 ---
 
 ## 📦 Быстрый старт
 
-### Требования для сборки
-- **Rust:** версия `1.80+` (stable)
-- **Linux:** установленные пакеты библиотек звука и D-Bus:
-  ```bash
-  # Arch Linux / Manjaro / Omarchy:
-  sudo pacman -S --needed alsa-lib dbus playerctl
-  
-  # Ubuntu / Debian:
-  sudo apt install -y libasound2-dev libdbus-1-dev playerctl
-  ```
-- **Windows:** MSVC C++ Build Tools (входят в состав Visual Studio / Visual C++ Redistributable).
+### 1. Системные зависимости
 
-### Команды запуска
+<details open>
+<summary><b>🐧 Linux (Arch Linux / Manjaro / Omarchy)</b></summary>
+
+```bash
+# Установка библиотек звука, D-Bus и медиа-контроллера playerctl
+sudo pacman -S --needed alsa-lib dbus playerctl
+```
+</details>
+
+<details>
+<summary><b>🐧 Linux (Ubuntu / Debian / Fedora)</b></summary>
+
+```bash
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y libasound2-dev libdbus-1-dev playerctl
+
+# Fedora / RHEL
+sudo dnf install -y alsa-lib-devel dbus-devel playerctl
+```
+</details>
+
+<details>
+<summary><b>🪟 Windows (10 / 11)</b></summary>
+
+* Установленный [Rust (stable)](https://www.rust-lang.org/) и компоненты **MSVC C++ Build Tools** (из состава Visual Studio Installer).
+* Дополнительных системных библиотек не требуется (используются нативные WinRT и WASAPI).
+</details>
+
+---
+
+### 2. Сборка и авторизация
 
 ```bash
 # 1. Клонировать репозиторий
 git clone https://github.com/medellin17/yamusic-native.git
 cd yamusic-native
 
-# 2. Получить ссылку для авторизации (OAuth Implicit Flow)
+# 2. Получить ссылку для авторизации в Яндексе (OAuth)
 cargo run -p yamusic-desktop -- --auth-url
 
-# 3. Сохранить токен после авторизации в браузере
+# 3. Сохранить полученный токен
 cargo run -p yamusic-desktop -- --set-token <ваш_токен>
 
 # 4. Запустить нативный десктопный плеер (GUI)
@@ -102,60 +155,45 @@ cargo run -p yamusic-desktop --release
 ```
 
 > [!TIP]
-> При наличии установленного официального клиента на Windows токен может быть извлечен автоматически из локальной сессии.
+> **Авто-импорт токена:** если на Windows уже установлен официальный клиент Яндекс Музыки, плеер может извлечь сохранённую сессию автоматически из LevelDB без необходимости ручного входа.
 
 ---
 
 ## ⌨️ Горячие клавиши
 
-| Клавиши | Контекст | Действие |
-|---|---|---|
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | **Глобально** *(Windows Hook / Linux playerctl)* | **Воспроизведение / Пауза** |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>→</kbd> | **Глобально** *(Windows Hook / Linux playerctl)* | **Следующий трек** (0 мс задержки) |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> | **Глобально** *(Windows Hook / Linux playerctl)* | **Предыдущий трек** |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd> | **Глобально** *(Windows Hook / Linux playerctl)* | **Регулировка громкости** (±5%) |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> | **Глобально** *(Windows Hook)* | **❤️ Поставить / снять лайк** |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>H</kbd> | **Глобально** *(Windows Hook)* | **Показать / скрыть плеер** из трея |
-| <kbd>Медиаклавиши</kbd> / <kbd>Bluetooth</kbd> | **Глобально** *(SMTC / MPRIS)* | Play/Pause, Next, Prev с клавиатуры и наушников |
-| <kbd>Alt</kbd> + <kbd>→</kbd> / <kbd>Alt</kbd> + <kbd>←</kbd> | Внутри приложения | Следующий / предыдущий трек |
-| <kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>Alt</kbd> + <kbd>↓</kbd> | Внутри приложения | Переключение вкладок меню |
-| <kbd>Ctrl</kbd> + <kbd>Q</kbd> / <kbd>Esc</kbd> | Внутри приложения | **Открыть / закрыть Очередь воспроизведения** |
-| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Внутри приложения | Фокус в поле глобального поиска |
-| <kbd>F11</kbd> / `🗗 HUD` | Внутри приложения | **Переключение в компактный Always-On-Top HUD** |
-| <kbd>Space</kbd> | Внутри приложения | Воспроизведение / Пауза |
-| <kbd>←</kbd> / <kbd>→</kbd> | Внутри приложения | Перемотка трека на ±5 секунд |
-| <kbd>Колёсико мыши</kbd> | Над HUD оверлеем | Регулировка громкости с отображением уровня |
+### 🎧 Глобальные хоткеи *(из любых окон и полноэкранных игр)*
 
----
+| Комбинация | Механизм | Действие |
+|---|:---:|---|
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | `Win32 Hook / Linux playerctl` | **Воспроизведение / Пауза** |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>→</kbd> | `Win32 Hook / Linux playerctl` | **Следующий трек** *(мгновенно, 0 мс)* |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> | `Win32 Hook / Linux playerctl` | **Предыдущий трек** |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd> | `Win32 Hook / Linux playerctl` | **Регулировка громкости** *(±5%)* |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> | `Win32 Hook` | **❤️ Поставить / снять лайк** |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>H</kbd> | `Win32 Hook` | **Показать / скрыть плеер** из трея |
+| <kbd>Media Play/Pause</kbd> / <kbd>Next</kbd> / <kbd>Prev</kbd> | `SMTC / MPRIS` | **Аппаратные клавиши** клавиатуры и Bluetooth-гарнитур |
 
-## 🏗️ Архитектура воркспейса
+### 🎵 Воспроизведение и навигация *(внутри приложения)*
 
-Проект организован как единый Cargo Workspace:
+| Комбинация / Действие | Область | Описание |
+|---|:---:|---|
+| <kbd>Space</kbd> | Везде | **Воспроизведение / Пауза** |
+| <kbd>Alt</kbd> + <kbd>→</kbd> / <kbd>Alt</kbd> + <kbd>←</kbd> | Везде | **Следующий / предыдущий трек** |
+| <kbd>←</kbd> / <kbd>→</kbd> | Везде | **Перемотка трека на ±5 секунд** |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | Везде | Регулировка громкости *(±5%)* |
+| <kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>Alt</kbd> + <kbd>↓</kbd> | Везде | **Циклическое переключение вкладок** *(Волна ↔ Чарты ↔ Поиск ↔ Коллекция)* |
+| <kbd>ПКМ по треку</kbd> / <kbd>➕</kbd> | Списки треков | **Контекстное меню:** «Играть следующим», «В очередь», «Мне нравится», «📁 Плейлисты ▶» |
+| <kbd>Backspace</kbd> / <kbd>Mouse 4/5</kbd> | Везде | Назад / Вперёд по истории экранов |
 
-```
-yamusic-native/
-├── Cargo.toml                # Корневой Workspace (members: desktop, hud)
-├── INDEX.md                  # Карта всей архитектуры и документации
-├── SYSTEM_INVARIANTS.md      # Архитектурные правила, потоки и безопасность
-├── YANDEX_API_SPEC.md        # Спецификация API Яндекс Музыки
-│
-├── desktop/                  # 🎵 Полноценный нативный десктопный клиент (Windows & Linux)
-│   ├── Cargo.toml            # eframe, rodio, reqwest (rustls), symphonia, souvlaki
-│   └── src/
-│       ├── main.rs           # Точка входа приложения и CLI аргументы
-│       ├── core/             # Headless ядро:
-│       │   ├── api/          # Web API Яндекс Музыки, Rotor Волна, чарты, станции
-│       │   ├── audio/        # Rodio worker (WASAPI/PipeWire), PlayerService, pre-buffering
-│       │   ├── auth/         # OAuth авторизация, хранилище токена (XDG / AppData)
-│       │   ├── scrobbler/    # Last.fm Web Auth 2.0 (локальный сервер), Now Playing, офлайн-буфер
-│       │   ├── smtc/         # Windows SMTC & Linux MPRIS (D-Bus zbus) контроллер
-│       │   └── tray/         # Системный трей Windows и глобальные хоткеи
-│       └── ui/               # Рендерер GUI на eframe (Хаб Волны, Коллекция, Очередь, AOD HUD)
-│
-└── hud/                      # 🪟 Внешний Always-On-Display AOD оверлей (Windows)
-    ├── Cargo.toml
-    └── src/main.rs           # Легковесный виджет поверх окон через WinRT SMTC
-```
+### 🪟 Окна, HUD-оверлей и поиск
+
+| Комбинация / Действие | Область | Описание |
+|---|:---:|---|
+| <kbd>F11</kbd> или кнопка `🗗 HUD` | Главное окно | **Трансформация в парящий Always-On-Top HUD и обратно** |
+| <kbd>Колёсико мыши</kbd> | Над HUD оверлеем | **Плавная регулировка громкости** со светящимся индикатором уровня |
+| <kbd>Ctrl</kbd> + <kbd>Q</kbd> / <kbd>Esc</kbd> | Везде | **Открыть / закрыть Очередь воспроизведения и Историю** |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Везде | Быстрый переход во вкладку Поиска с фокусом в строку ввода |
+| Кнопка `💾` в плеер-баре | Плеер-бар | **Сохранение играющего трека в MP3** *(в 1 клик прямо из памяти)* |
 
 ---
 
