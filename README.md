@@ -1,8 +1,8 @@
-# YaMusic — Suite нативного аудио на Rust для Windows
+# YaMusic — Suite нативного аудио на Rust для Windows и Linux
 
-Легковесный стек инструментов для Яндекс Музыки на чистом **Rust** без Electron и Chromium:
-1. **`yamusic-hud`** — ультракомпактный Always-On-Display (AOD) стеклянный виджет-оверлей поверх всех окон (`.craft-glass`).
-2. **`yamusic-desktop`** — полноценный нативный десктопный клиент с автономным аудиодвижком (`rodio 0.20` + WASAPI), API-клиентом «Моей Волны» и GUI на `eframe/egui`.
+Легковесный кроссплатформенный стек инструментов для Яндекс Музыки на чистом **Rust** без Electron и Chromium:
+1. **`yamusic-desktop`** — полноценный нативный десктопный клиент (Windows + Linux) с автономным аудиодвижком (`rodio 0.20` + WASAPI на Windows / PipeWire & ALSA на Linux), аппаратными медиа-контролами (Windows SMTC / Linux MPRIS D-Bus), клиентом «Моей Волны» и GUI на `eframe/egui` (Wayland / X11).
+2. **`yamusic-hud`** — ультракомпактный Always-On-Display (AOD) стеклянный виджет-оверлей поверх всех окон (`.craft-glass`) под Windows.
 
 ---
 
@@ -12,10 +12,11 @@
 * Потребляет 400–700 МБ оперативной памяти.
 * Не имеет компактного Always-On-Top оверлея.
 * Нагружает систему фоновыми процессами веб-рендеринга.
+* Официально не имеет нативной Linux-версии без оверхеда Electron.
 
 **Наш стек решает обе задачи:**
-- **AOD HUD (`hud/`):** плавающий прозрачный виджет (~12 МБ RAM, 0% CPU), управляющий музыкой через системный WinRT SMTC.
-- **Desktop Client (`desktop/`):** автономный плеер на pure-Rust без единого веб-процесса (~60 МБ RAM, 0.1% CPU вместо 600 МБ и 1.5% CPU официального плеера), играющий бесконечную «Мою Волну» через нативный WASAPI.
+- **Desktop Client (`desktop/`):** нативный автономный плеер на pure-Rust без единого веб-процесса (~60 МБ RAM, 0.1% CPU вместо 600 МБ и 1.5% CPU официального плеера), играющий бесконечную «Мою Волну» через нативный аудиовывод на Windows (WASAPI) и Linux (PipeWire/PulseAudio/ALSA).
+- **AOD HUD (`hud/`):** плавающий прозрачный виджет Windows (~12 МБ RAM, 0% CPU), управляющий музыкой через системный WinRT SMTC.
 
 ---
 
@@ -53,17 +54,8 @@ yamusic-hud/
 
 ## 💻 Быстрый старт и CLI команды
 
-### Плавающий AOD HUD (`yamusic-hud`):
-```powershell
-# Запуск прозрачного стеклянного HUD виджета поверх окон
-cargo run -p yamusic-hud
-
-# CLI smoke-тест WinRT SMTC (проверка связи с запущенной Яндекс Музыкой)
-cargo run -p yamusic-hud -- --cli
-```
-
-### Нативный плеер (`yamusic-desktop`):
-```powershell
+### Нативный плеер (`yamusic-desktop`) — Windows & Linux:
+```bash
 # 1. Получить ссылку для авторизации в браузере (OAuth)
 cargo run -p yamusic-desktop -- --auth-url
 
@@ -73,8 +65,17 @@ cargo run -p yamusic-desktop -- --set-token <your_token>
 # 3. Сквозной тест воспроизведения «Моей Волны» в фоне (без GUI)
 cargo run -p yamusic-desktop -- --play-smoke
 
-# 4. Запуск полноценного десктопного GUI плеера
+# 4. Запуск полноценного десктопного GUI плеера (Wayland / X11 / Win32)
 cargo run -p yamusic-desktop
+```
+
+### Плавающий AOD HUD (`yamusic-hud`) — Windows:
+```powershell
+# Запуск прозрачного стеклянного HUD виджета поверх окон
+cargo run -p yamusic-hud
+
+# CLI smoke-тест WinRT SMTC (проверка связи с запущенной Яндекс Музыкой)
+cargo run -p yamusic-hud -- --cli
 ```
 
 ---
@@ -107,6 +108,7 @@ cargo run -p yamusic-desktop
 - [x] **Карточка 20: Локальное сохранение треков в MP3 (`desktop/src/core/config.rs`, `ui/`)** — сохранение треков в 1 клик (`💾` / ПКМ), zero-latency запись из памяти без повторного сетевого трафика, внедрение ID3v2.3 тегов и HD-обложек, открытие в Проводнике (`/select`).
 - [x] **Карточка 21: Полноценный скробблинг в Last.fm (`desktop/src/core/scrobbler/`, `audio/`, `ui/`)** — Web Auth 2.0 с локальным callback-сервером (`127.0.0.1:40123`), Now Playing через 3.5 с, Scrobble при 50% трека или 240 с, физический учет времени через `Instant` (защита от перемоток), офлайн-буфер до 500 треков с автодосылкой и бейдж `fm` в плеере.
 - [x] **Карточка 22: Маркировка Explicit-треков (`[E]`) (`desktop/src/core/api/models.rs`, `ui/`)** — десериализация меток ненормативной лексики из API Яндекса (`explicit`, `contentWarning`, `disclaimers`) и отображение аккуратного бейджа `[E]` рядом с названиями треков во всех списках, очереди, плеер-баре и AOD HUD.
+- [x] **Карточка 23: Нативная поддержка Linux (Wayland, X11, MPRIS/D-Bus, XDG)** — единая кодовая база для Windows и Linux в одном репозитории: нативный рендеринг через `eframe` (Glow/Wayland/X11), интеграция с системным медиаконтроллером через MPRIS (`souvlaki` + pure-Rust `zbus`), автоматическое сохранение токена/кэша в стандартные XDG директории (`~/.config/yamusic-desktop/`), интеграция с PipeWire/PulseAudio/ALSA через CPAL, системный `.desktop`-ярлык и управление через `playerctl`/виджеты Waybar.
 
 ---
 

@@ -248,7 +248,6 @@ pub struct DesktopApp {
     content_scroll_id: Option<egui::Id>,
     queue_scroll_id: Option<egui::Id>,
 
-    #[cfg(target_os = "windows")]
     smtc: Option<crate::core::smtc::SmtcService>,
     smtc_cover_tx: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
     smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
@@ -608,7 +607,6 @@ impl DesktopApp {
             content_scroll_id: None,
             queue_scroll_id: None,
 
-            #[cfg(target_os = "windows")]
             smtc: None,
             smtc_cover_tx,
             smtc_cover_rx,
@@ -1861,7 +1859,7 @@ impl eframe::App for DesktopApp {
                     self.app_hwnd = Some(app_hwnd_isize);
 
                     if self.smtc.is_none() {
-                        match crate::core::smtc::SmtcService::new(hwnd_ptr, self.player_cmd_tx.clone()) {
+                        match crate::core::smtc::SmtcService::new(Some(hwnd_ptr), self.player_cmd_tx.clone()) {
                             Ok(mut smtc) => {
                                 println!("[OK] Windows SMTC (System Media Transport Controls) успешно подключен.");
                                 if let Some(track) = &self.current_track {
@@ -1896,6 +1894,24 @@ impl eframe::App for DesktopApp {
             }
         }
 
+        // Инициализация Linux MPRIS (D-Bus)
+        #[cfg(not(target_os = "windows"))]
+        if self.smtc.is_none() {
+            match crate::core::smtc::SmtcService::new(None, self.player_cmd_tx.clone()) {
+                Ok(mut smtc) => {
+                    println!("[OK] Linux MPRIS (D-Bus) медиаконтроллер успешно подключен.");
+                    if let Some(track) = &self.current_track {
+                        smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
+                        smtc.set_playback(self.is_playing, self.position);
+                    }
+                    self.smtc = Some(smtc);
+                }
+                Err(e) => {
+                    eprintln!("[WARN] Не удалось инициализировать Linux MPRIS: {e}");
+                }
+            }
+        }
+
         // Обработка нажатия на крестик [X]:
         // Если музыка играет — сворачиваем в системный трей, продолжая играть.
         // Если музыка на паузе / остановлена — закрываем приложение полностью.
@@ -1911,9 +1927,8 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Прием локально предзагруженных файлов обложек для SMTC
+        // Прием локально предзагруженных файлов обложек для SMTC / MPRIS
         while let Ok((track_id, path)) = self.smtc_cover_rx.try_recv() {
-            #[cfg(target_os = "windows")]
             if let Some(smtc) = &mut self.smtc {
                 smtc.apply_local_cover(&track_id, &path);
             }
@@ -1937,7 +1952,6 @@ impl eframe::App for DesktopApp {
                     self.position = Duration::ZERO;
                     self.is_seeking = false;
 
-                    #[cfg(target_os = "windows")]
                     if let Some(smtc) = &mut self.smtc {
                         smtc.set_track(&track, duration, Some(self.smtc_cover_tx.clone()));
                     }
@@ -1982,7 +1996,6 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::PlaybackStateChanged { is_playing } => {
                     self.is_playing = is_playing;
 
-                    #[cfg(target_os = "windows")]
                     if let Some(smtc) = &mut self.smtc {
                         smtc.set_playback(is_playing, self.position);
                     }
@@ -1998,7 +2011,6 @@ impl eframe::App for DesktopApp {
                         self.position = pos;
                     }
 
-                    #[cfg(target_os = "windows")]
                     if let Some(smtc) = &mut self.smtc {
                         smtc.update_position_throttled(self.is_playing, pos);
                     }

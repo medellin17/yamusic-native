@@ -4,7 +4,3 @@ ar = "C:/msys64/mingw64/bin/ar.exe"
 rustflags = [
     "-L", "native=C:/msys64/mingw64/lib"
 ]
-
-[env]
-CC = "C:/msys64/mingw64/bin/gcc.exe"
-AR = "C:/msys64/mingw64/bin/ar.exe"

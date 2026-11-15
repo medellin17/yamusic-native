@@ -20,17 +20,41 @@ impl YandexToken {
     }
 }
 
-/// Ищет путь к каталогу LevelDB Яндекс Музыки в %APPDATA%
+/// Ищет путь к каталогу LevelDB Яндекс Музыки
 pub fn get_leveldb_dir() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    let dir = PathBuf::from(appdata)
-        .join("YandexMusic")
-        .join("Local Storage")
-        .join("leveldb");
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var("APPDATA").ok()?;
+        let dir = PathBuf::from(appdata)
+            .join("YandexMusic")
+            .join("Local Storage")
+            .join("leveldb");
 
-    if dir.exists() {
-        Some(dir)
-    } else {
+        if dir.exists() {
+            Some(dir)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let config_base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))?;
+
+        let candidates = [
+            config_base.join("YandexMusic").join("Local Storage").join("leveldb"),
+            config_base.join("yandex-music").join("Local Storage").join("leveldb"),
+            config_base.join("Yandex").join("YandexMusic").join("Local Storage").join("leveldb"),
+        ];
+
+        for c in candidates {
+            if c.exists() {
+                return Some(c);
+            }
+        }
         None
     }
 }

@@ -29,15 +29,15 @@ pub struct SmtcService {
 }
 
 impl SmtcService {
-    /// Создает и регистрирует SMTC-контроллер для главного окна приложения
+    /// Создает и регистрирует SMTC/MPRIS-контроллер для приложения
     pub fn new(
-        hwnd: *mut c_void,
+        hwnd: Option<*mut c_void>,
         cmd_tx: UnboundedSender<PlayerCommand>,
     ) -> Result<Self, String> {
         let config = PlatformConfig {
             display_name: "YaMusic",
             dbus_name: "ru.yandex.desktop.music",
-            hwnd: Some(hwnd),
+            hwnd,
         };
 
         let mut controls = MediaControls::new(config).map_err(|e| format!("SMTC init failed: {e}"))?;

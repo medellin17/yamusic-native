@@ -20,10 +20,20 @@ impl StoredAuth {
     }
 }
 
-/// Возвращает путь к директории конфигурации yamusic-desktop в %APPDATA%
+/// Возвращает путь к директории конфигурации yamusic-desktop (%APPDATA% на Windows или ~/.config на Linux)
 pub fn get_app_dir() -> PathBuf {
-    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = PathBuf::from(appdata).join("yamusic-desktop");
+    #[cfg(target_os = "windows")]
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let dir = base.join("yamusic-desktop");
     if !dir.exists() {
         let _ = fs::create_dir_all(&dir);
     }

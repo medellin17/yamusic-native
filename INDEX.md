@@ -2,12 +2,12 @@
 confidence: high
 status: active
 valid_from: 2026-10-11
-last_verified: 2026-11-14
+last_verified: 2026-11-15
 ---
 
 # YaMusic HUD — Индекс документации и архитектуры
 
-Легковесный, нативный Always-On-Display (AOD) HUD и медиа-контроллер для Яндекс Музыки на Rust.
+Легковесный, нативный кроссплатформенный плеер и медиа-контроллер для Яндекс Музыки на Rust (Windows & Linux).
 
 ## 🧭 Навигация по документации
 
@@ -24,12 +24,12 @@ last_verified: 2026-11-14
 
 ## 💻 Команды CLI
 
-- `cargo run -p yamusic-hud` — запуск Always-On-Display стеклянного виджета-оверлея.
-- `cargo run -p yamusic-hud -- --cli` — CLI smoke-тест WinRT SMTC (сессия и трек внешнего плеера).
-- `cargo run -p yamusic-hud -- --token` — проверка извлечения OAuth-токена из LevelDB.
-- `cargo run -p yamusic-desktop` — запуск полноценного нативного клиента на Rust.
+- `cargo run -p yamusic-desktop` — запуск полноценного нативного клиента на Rust (Windows & Linux).
 - `cargo run -p yamusic-desktop -- --wave-smoke` — smoke-тест API клиента и Моей Волны.
-- `cargo run -p yamusic-desktop -- --play-smoke` — полный сквозной smoke-тест автономного аудиодвижка (загрузка потока, WASAPI, автопереключение треков).
+- `cargo run -p yamusic-desktop -- --play-smoke` — полный сквозной smoke-тест автономного аудиодвижка (загрузка потока, WASAPI/PipeWire, автопереключение треков).
+- `cargo run -p yamusic-hud` — запуск Always-On-Display стеклянного виджета-оверлея (Windows).
+- `cargo run -p yamusic-hud -- --cli` — CLI smoke-тест WinRT SMTC (Windows: сессия и трек внешнего плеера).
+- `cargo run -p yamusic-hud -- --token` — проверка извлечения OAuth-токена из LevelDB (Windows).
 
 
 ## 🧩 Карта архитектуры и модулей (Cargo Workspace)

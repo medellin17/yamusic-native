@@ -354,6 +354,20 @@
 - **Индикация в плеере:**
   - В нижней панели плеера отображается переключаемый бейдж `fm` (серый `fm` при ожидании порога → красный `fm` при Now Playing → зеленый `✓fm` при успешном скроббле; клик открывает профиль пользователя `https://www.last.fm/user/<username>`).
 
+## 14. Кроссплатформенная архитектура (Windows & Linux)
+- **Единый репозиторий и воркспейс:**
+  - В корневом `Cargo.toml` прописан `default-members = ["desktop"]`. При вызове `cargo build` или `cargo check` на Linux автоматически компилируется кроссплатформенный клиент `yamusic-desktop`, минуя Windows-специфичный крейт `hud`.
+  - Windows-специфичные зависимости (крейт `windows`) изолированы секциями `[target.'cfg(windows)'.dependencies]` и `#[cfg(windows)]`.
+- **Пути к файлам (XDG vs APPDATA):**
+  - На Windows файлы авторизации, конфигурации и кэшей хранятся в `%APPDATA%\yamusic-desktop\`.
+  - На Linux пути соответствуют стандарту XDG: конфигурация и токен в `$XDG_CONFIG_HOME/yamusic-desktop/` (фоллбэк: `~/.config/yamusic-desktop/`).
+- **Медиа-контроллеры (SMTC vs MPRIS):**
+  - На Windows интеграция выполняется через Windows SMTC (`souvlaki` с передачей `hwnd`).
+  - На Linux интеграция выполняется через стандарт **MPRIS (D-Bus)** (`souvlaki` с бэкендом `use_zbus`, `hwnd: None`). Плеер регистрирует `ru.yandex.desktop.music` и управляется системными виджетами панели (Waybar, Omarchy), `playerctl`, аппаратными клавишами клавиатуры и Bluetooth-гарнитурами.
+- **Аудиовывод:**
+  - Чистый pure-Rust аудиостек (`rodio` + `symphonia` декодеры) нативно выводит звук через WASAPI на Windows и через PipeWire/PulseAudio/ALSA на Linux через CPAL без дополнительных драйверов и трансляторов.
+
+
 
 
 

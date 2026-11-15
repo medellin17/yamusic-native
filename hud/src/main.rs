@@ -1,10 +1,15 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
 pub mod auth;
+#[cfg(windows)]
 mod smtc;
+#[cfg(windows)]
 mod ui;
 
+#[cfg(windows)]
 use std::sync::mpsc::channel;
+#[cfg(windows)]
 use smtc::worker::SmtcWorker;
 
 #[cfg(windows)]
@@ -19,16 +24,15 @@ fn attach_console() {
     }
 }
 
+#[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--cli" {
-        #[cfg(windows)]
         attach_console();
         run_cli_smoke();
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--token" {
-        #[cfg(windows)]
         attach_console();
         run_token_check();
         return Ok(());
@@ -46,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn run_token_check() {
     println!("=== YaMusic HUD: Auth Token Extractor ===");
     if let Some(dir) = auth::get_leveldb_dir() {
@@ -63,6 +68,7 @@ fn run_token_check() {
     }
 }
 
+#[cfg(windows)]
 fn run_cli_smoke() {
     println!("=== YaMusic HUD: CLI Smoke Test ===");
     if let Ok(engine) = smtc::engine::SmtcEngine::new() {
@@ -78,4 +84,9 @@ fn run_cli_smoke() {
             println!("[INFO] Сессия не найдена.");
         }
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("yamusic-hud is designed for Windows (WinRT Media Control). Use yamusic-desktop on Linux.");
 }
