@@ -31,6 +31,7 @@ pub fn run_desktop_app(
     player_event_rx: UnboundedReceiver<PlayerEvent>,
     initial_volume: f32,
     start_in_tray: bool,
+    smtc: crate::core::smtc::SharedSmtc,
 ) -> eframe::Result {
     let icon_bytes = include_bytes!("../../../hud/assets/icon_48x48.png");
     let icon_data = if let Ok(img) = image::load_from_memory(icon_bytes) {
@@ -74,6 +75,7 @@ pub fn run_desktop_app(
                 player_cmd_tx,
                 player_event_rx,
                 initial_volume,
+                smtc,
             )))
         }),
     )
@@ -250,7 +252,12 @@ pub struct DesktopApp {
     content_scroll_id: Option<egui::Id>,
     queue_scroll_id: Option<egui::Id>,
 
+    #[cfg(target_os = "linux")]
+    smtc: crate::core::smtc::SharedSmtc,
+    #[cfg(not(target_os = "linux"))]
     smtc: Option<crate::core::smtc::SmtcService>,
+    #[cfg(target_os = "linux")]
+    smtc_initialized: bool,
     smtc_cover_tx: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
     smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
     #[cfg(target_os = "windows")]
@@ -508,6 +515,7 @@ impl DesktopApp {
         player_cmd_tx: UnboundedSender<PlayerCommand>,
         player_event_rx: UnboundedReceiver<PlayerEvent>,
         initial_volume: f32,
+        smtc: crate::core::smtc::SharedSmtc,
     ) -> Self {
         // Запускаем фоновую синхронизацию любимых треков, пользовательских плейлистов и получение очереди
         let _ = player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
@@ -609,7 +617,19 @@ impl DesktopApp {
             content_scroll_id: None,
             queue_scroll_id: None,
 
-            smtc: None,
+            smtc: {
+                #[cfg(target_os = "linux")]
+                {
+                    smtc
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = smtc;
+                    None
+                }
+            },
+            #[cfg(target_os = "linux")]
+            smtc_initialized: false,
             smtc_cover_tx,
             smtc_cover_rx,
             #[cfg(target_os = "windows")]
@@ -623,6 +643,18 @@ impl DesktopApp {
             lastfm_auth_token: None,
             lastfm_auth_url: None,
         }
+    }
+
+    /// Доступ к медиаконтроллеру без платформенных `cfg` в местах вызова.
+    /// На Linux контроллер общий с `PlayerService` и живёт под мьютексом.
+    #[cfg(target_os = "linux")]
+    fn with_smtc<R>(&self, f: impl FnOnce(&mut crate::core::smtc::SmtcService) -> R) -> Option<R> {
+        self.smtc.lock().unwrap().as_mut().map(f)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_smtc<R>(&mut self, f: impl FnOnce(&mut crate::core::smtc::SmtcService) -> R) -> Option<R> {
+        self.smtc.as_mut().map(f)
     }
 
     fn capture_nav_snapshot(&self) -> NavSnapshot {
@@ -1896,22 +1928,21 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Инициализация Linux MPRIS (D-Bus)
-        #[cfg(not(target_os = "windows"))]
-        if self.smtc.is_none() {
-            match crate::core::smtc::SmtcService::new(None, self.player_cmd_tx.clone()) {
-                Ok(mut smtc) => {
-                    println!("[OK] Linux MPRIS (D-Bus) медиаконтроллер успешно подключен.");
-                    smtc.set_volume(self.volume);
-                    if let Some(track) = &self.current_track {
-                        smtc.set_track(track, self.duration, Some(self.smtc_cover_tx.clone()));
-                        smtc.set_playback(self.is_playing, self.position);
-                    }
-                    self.smtc = Some(smtc);
+        // Инициализация Linux MPRIS (D-Bus) выполняется в PlayerService; здесь только
+        // досылаем метаданные, когда контроллер появился (у сервиса может не быть кадра UI)
+        #[cfg(target_os = "linux")]
+        if !self.smtc_initialized {
+            let cover_tx = self.smtc_cover_tx.clone();
+            let track = self.current_track.clone();
+            let duration = self.duration;
+            let is_playing = self.is_playing;
+            let position = self.position;
+            if let Some(smtc) = self.smtc.lock().unwrap().as_mut() {
+                if let Some(track) = &track {
+                    smtc.set_track(track, duration, Some(cover_tx));
                 }
-                Err(e) => {
-                    eprintln!("[WARN] Не удалось инициализировать Linux MPRIS: {e}");
-                }
+                smtc.set_playback(is_playing, position);
+                self.smtc_initialized = true;
             }
         }
 
@@ -1932,9 +1963,7 @@ impl eframe::App for DesktopApp {
 
         // Прием локально предзагруженных файлов обложек для SMTC / MPRIS
         while let Ok((track_id, path)) = self.smtc_cover_rx.try_recv() {
-            if let Some(smtc) = &mut self.smtc {
-                smtc.apply_local_cover(&track_id, &path);
-            }
+            self.with_smtc(|smtc| smtc.apply_local_cover(&track_id, &path));
         }
 
         // Обновляем загруженные GPU-текстуры обложек
@@ -1955,9 +1984,8 @@ impl eframe::App for DesktopApp {
                     self.position = Duration::ZERO;
                     self.is_seeking = false;
 
-                    if let Some(smtc) = &mut self.smtc {
-                        smtc.set_track(&track, duration, Some(self.smtc_cover_tx.clone()));
-                    }
+                    let cover_tx = self.smtc_cover_tx.clone();
+                    self.with_smtc(|smtc| smtc.set_track(&track, duration, Some(cover_tx)));
 
                     #[cfg(target_os = "windows")]
                     if let Some(tray) = &self.tray {
@@ -1999,9 +2027,8 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::PlaybackStateChanged { is_playing } => {
                     self.is_playing = is_playing;
 
-                    if let Some(smtc) = &mut self.smtc {
-                        smtc.set_playback(is_playing, self.position);
-                    }
+                    let position = self.position;
+                    self.with_smtc(|smtc| smtc.set_playback(is_playing, position));
                 }
                 PlayerEvent::ModeChanged(mode) => {
                     self.playback_mode = mode;
@@ -2014,15 +2041,12 @@ impl eframe::App for DesktopApp {
                         self.position = pos;
                     }
 
-                    if let Some(smtc) = &mut self.smtc {
-                        smtc.update_position_throttled(self.is_playing, pos);
-                    }
+                    let is_playing = self.is_playing;
+                    self.with_smtc(|smtc| smtc.update_position_throttled(is_playing, pos));
                 }
                 PlayerEvent::VolumeChanged(v) => {
+                    // Публикацию в MPRIS выполняет PlayerService (он работает и в фоне)
                     self.volume = v;
-                    if let Some(smtc) = &mut self.smtc {
-                        smtc.set_volume(v);
-                    }
                 }
                 PlayerEvent::UserPlaylistsLoaded(playlists) => {
                     self.user_playlists = playlists;
@@ -5893,15 +5917,15 @@ impl eframe::App for DesktopApp {
 
                                         let mut enabled = self.app_config.lastfm_enabled;
                                         if ui.checkbox(&mut enabled, "Включить автоматический скробблинг треков в Last.fm").changed() {
+                                            crate::core::config::update_config(|cfg| cfg.lastfm_enabled = enabled);
                                             self.app_config.lastfm_enabled = enabled;
-                                            crate::core::config::save_config(&self.app_config);
                                             let _ = self.player_cmd_tx.send(PlayerCommand::SetLastFmEnabled(enabled));
                                         }
 
                                         let mut show_icon = self.app_config.lastfm_show_bar_icon;
                                         if ui.checkbox(&mut show_icon, "Показывать значок Last.fm в нижней панели плеера").changed() {
+                                            crate::core::config::update_config(|cfg| cfg.lastfm_show_bar_icon = show_icon);
                                             self.app_config.lastfm_show_bar_icon = show_icon;
-                                            crate::core::config::save_config(&self.app_config);
                                         }
 
                                         ui.add_space(8.0);
@@ -7490,7 +7514,7 @@ mod tests {
     fn test_autoscroll_click_to_scroll_and_hold_drag() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = DesktopApp::new(tx, erx, 0.5);
+        let mut app = DesktopApp::new(tx, erx, 0.5, Default::default());
 
         let ctx = egui::Context::default();
         let scroll_rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(500.0, 500.0));

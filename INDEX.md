@@ -2,7 +2,7 @@
 confidence: high
 status: active
 valid_from: 2026-10-11
-last_verified: 2026-11-15
+last_verified: 2026-11-18
 ---
 
 # YaMusic HUD — Индекс документации и архитектуры
@@ -56,7 +56,7 @@ yamusic-hud/
         │   ├── scrobbler/    # Last.fm Web Auth 2.0 (локальный callback-сервер), Now Playing, скробблинг, офлайн-буфер
         │   ├── api/          # Web API клиент, download-info, Rotor Моя Волна, тематические станции
         │   ├── audio/        # Rodio worker (WASAPI/PipeWire), воспроизведение, pre-buffering
-        │   ├── smtc/         # Windows SMTC / Linux MPRIS (D-Bus) провайдер, мультимедиа-клавиши и Bluetooth
+        │   ├── smtc/         # Windows SMTC / Linux MPRIS (D-Bus): SharedSmtc, publish_volume, медиаклавиши и Bluetooth
         │   ├── tray/         # Системный трей Windows / хоткеи Wayland/playerctl, уведомления
         │   └── autostart.rs  # Автозапуск со стартом Windows через реестр HKCU
         └── ui/               # Нативный GUI (Хаб станций Моей Волны, Коллекция, Настройки, Хоткеи, Win32 Overlay)

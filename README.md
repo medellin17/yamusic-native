@@ -200,7 +200,7 @@ cargo run -p yamusic-desktop --release
 ## 🚀 Дорожная карта
 
 <details>
-<summary><b>Развернуть историю реализации по карточкам (23 карточки)</b></summary>
+<summary><b>Развернуть историю реализации по карточкам (24 карточки)</b></summary>
 
 - [x] **Карточка 1: WinRT SMTC Engine (`hud/src/smtc/`)** — захват внешней сессии, метаданные, обложка, команды.
 - [x] **Карточка 2: Always-On-Display GUI (`hud/src/ui/`)** — стеклянный морфизм `.craft-glass`, анимация раскрытия из центра, свободный drag-and-drop.
@@ -224,6 +224,7 @@ cargo run -p yamusic-desktop --release
 - [x] **Карточка 21: Полноценный скробблинг в Last.fm (`desktop/src/core/scrobbler/`, `ui/`)** — Web Auth 2.0 с локальным callback-сервером, Now Playing, Scrobble при 50%, офлайн-буфер до 500 треков.
 - [x] **Карточка 22: Маркировка Explicit-треков (`[E]`) (`desktop/src/core/api/models.rs`, `ui/`)** — десериализация меток ненормативной лексики и аккуратный бейдж `[E]`.
 - [x] **Карточка 23: Нативная поддержка Linux (Wayland, X11, MPRIS/D-Bus, XDG)** — нативный рендеринг через Glow, привязка Wayland `app_id: "yamusic"`, keep-alive таймер для исключения ANR в Hyprland, MPRIS D-Bus (`souvlaki` + `zbus`), двустороннее управление громкостью (`SetVolume`), XDG каталоги и глобальные биндинги `playerctl`.
+- [x] **Карточка 24: MPRIS-громкость в фоне (`core/smtc/`, `core/audio/player_service.rs`)** — контроллер переехал из UI в `PlayerService` (общий хэндл `SharedSmtc`), поэтому `playerctl volume 0.05+` работает при скрытом окне и в трее; создание MPRIS с ретраями и проверкой сокета D-Bus; запись `config.json` троттлится до 2 раз/с с сохранением чужих полей.
 
 </details>
 

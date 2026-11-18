@@ -297,6 +297,14 @@ fn shuffle_tracks(tracks: &mut [Track]) {
     }
 }
 
+/// Минимальный интервал между записями `volume` в `config.json`.
+const VOLUME_SAVE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Решает, можно ли записать громкость сейчас (чистая функция для тестов).
+fn should_save_volume(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= VOLUME_SAVE_INTERVAL)
+}
+
 /// Сервис воспроизведения музыки: оркестрирует очередь «Моей Волны»,
 /// сетевую фоновую загрузку в Tokio и синхронный аудиопоток rodio.
 pub struct PlayerService {
@@ -331,6 +339,9 @@ pub struct PlayerService {
     last_config_save_time: Option<Instant>,
     pending_seek_on_start: Option<Duration>,
     current_playback_id: u64,
+    smtc: crate::core::smtc::SharedSmtc,
+    last_volume_save: Option<Instant>,
+    pending_volume_save: bool,
 
     lastfm_client: Option<crate::core::scrobbler::LastFmClient>,
     lastfm_session_key: Option<String>,
@@ -356,6 +367,7 @@ impl PlayerService {
         audio_cmd_tx: StdSender<AudioCommand>,
         audio_event_rx: UnboundedReceiver<AudioEvent>,
         initial_volume: f32,
+        smtc: crate::core::smtc::SharedSmtc,
     ) -> (UnboundedSender<PlayerCommand>, UnboundedReceiver<PlayerEvent>) {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
@@ -403,6 +415,9 @@ impl PlayerService {
             last_config_save_time: None,
             pending_seek_on_start: None,
             current_playback_id: 0,
+            smtc,
+            last_volume_save: None,
+            pending_volume_save: false,
             lastfm_client,
             lastfm_session_key,
             lastfm_enabled,
@@ -414,6 +429,37 @@ impl PlayerService {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let _ = self_cmd.send(PlayerCommand::FlushLastFmQueue);
+            });
+        }
+
+        // MPRIS создаётся здесь, а не в UI: сервис работает и в фоне (свёрнутое окно,
+        // без кадров отрисовки). Повторные попытки — на случай позднего старта session bus.
+        // В тестах контроллер не создаём, чтобы не занимать D-Bus имя приложения.
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let shared = service.smtc.clone();
+            let tx = cmd_tx.clone();
+            let vol = initial_volume.clamp(0.0, 1.0);
+            tokio::spawn(async move {
+                for delay_ms in [0u64, 200, 500, 1000, 2000, 5000] {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    if !crate::core::smtc::session_bus_reachable() {
+                        eprintln!("[WARN] MPRIS init attempt failed: session bus недоступен");
+                        continue;
+                    }
+                    match crate::core::smtc::SmtcService::new(None, tx.clone()) {
+                        Ok(mut smtc) => {
+                            smtc.set_volume(vol);
+                            *shared.lock().unwrap() = Some(smtc);
+                            println!("[OK] Linux MPRIS (D-Bus) медиаконтроллер подключен.");
+                            return;
+                        }
+                        Err(e) => eprintln!("[WARN] MPRIS init attempt failed: {e}"),
+                    }
+                }
+                eprintln!("[WARN] Linux MPRIS недоступен: попытки исчерпаны, громкость только внутри приложения");
             });
         }
 
@@ -431,18 +477,45 @@ impl PlayerService {
             ));
         }
 
+        let mut volume_tick = tokio::time::interval(VOLUME_SAVE_INTERVAL);
+        volume_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut cmd_open = true;
+        let mut audio_open = true;
         loop {
+            // Проверяем до select!: со всеми выключенными ветками он паникует
+            if !cmd_open && !audio_open {
+                break;
+            }
             tokio::select! {
-                Some(cmd) = self.cmd_rx.recv() => {
-                    self.handle_command(cmd).await;
-                }
-                Some(audio_event) = self.audio_event_rx.recv() => {
-                    self.handle_audio_event(audio_event).await;
-                }
-                else => {
-                    break;
+                cmd = self.cmd_rx.recv(), if cmd_open => match cmd {
+                    Some(cmd) => self.handle_command(cmd).await,
+                    None => cmd_open = false,
+                },
+                ev = self.audio_event_rx.recv(), if audio_open => match ev {
+                    Some(audio_event) => self.handle_audio_event(audio_event).await,
+                    None => audio_open = false,
+                },
+                _ = volume_tick.tick(), if self.pending_volume_save => {
+                    self.save_volume_throttled();
                 }
             }
+        }
+
+        // Гарантируем сохранение последнего значения, отложенного троттлингом
+        if self.pending_volume_save {
+            crate::core::config::save_volume(self.volume);
+        }
+    }
+
+    fn save_volume_throttled(&mut self) {
+        let now = Instant::now();
+        if should_save_volume(self.last_volume_save, now) {
+            crate::core::config::save_volume(self.volume);
+            self.last_volume_save = Some(now);
+            self.pending_volume_save = false;
+        } else {
+            self.pending_volume_save = true;
         }
     }
 
@@ -554,13 +627,15 @@ impl PlayerService {
                 self.volume = v.clamp(0.0, 1.0);
                 let _ = self.audio_cmd_tx.send(AudioCommand::SetVolume(self.volume));
                 let _ = self.event_tx.send(PlayerEvent::VolumeChanged(self.volume));
-                crate::core::config::save_volume(self.volume);
+                crate::core::smtc::publish_volume(&self.smtc, self.volume);
+                self.save_volume_throttled();
             }
             PlayerCommand::AdjustVolume(delta) => {
                 self.volume = (self.volume + delta).clamp(0.0, 1.0);
                 let _ = self.audio_cmd_tx.send(AudioCommand::SetVolume(self.volume));
                 let _ = self.event_tx.send(PlayerEvent::VolumeChanged(self.volume));
-                crate::core::config::save_volume(self.volume);
+                crate::core::smtc::publish_volume(&self.smtc, self.volume);
+                self.save_volume_throttled();
             }
             PlayerCommand::Seek(pos) => {
                 let _ = self.audio_cmd_tx.send(AudioCommand::Seek(pos));
@@ -2141,6 +2216,9 @@ impl PlayerService {
             AudioEvent::VolumeChanged(v) => {
                 self.volume = v;
                 let _ = self.event_tx.send(PlayerEvent::VolumeChanged(v));
+                // Публиковать в MPRIS здесь нельзя: воркер эхом отвечает на каждый
+                // AudioCommand::SetVolume, и устаревшее эхо вернуло бы старое значение.
+                // Единственный писатель — командный путь SetVolume/AdjustVolume.
             }
             AudioEvent::DeviceChanged(dev) => {
                 let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!("Аудиовывод: {dev}")));
@@ -2197,7 +2275,7 @@ mod tests {
     async fn test_queue_enqueue_and_remove() {
         let (audio_tx, _) = std::sync::mpsc::channel();
         let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5);
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5, Default::default());
 
         let t1 = make_test_track(1, "Трек 1");
         let t2 = make_test_track(2, "Трек 2");
@@ -2248,6 +2326,14 @@ mod tests {
     }
 
     #[test]
+    fn test_should_save_volume_interval() {
+        let now = Instant::now();
+        assert!(should_save_volume(None, now));
+        assert!(!should_save_volume(Some(now - Duration::from_millis(499)), now));
+        assert!(should_save_volume(Some(now - Duration::from_millis(500)), now));
+    }
+
+    #[test]
     fn test_repeat_mode_cycling() {
         let mode = RepeatMode::Off;
         assert_eq!(mode.next(), RepeatMode::All);
@@ -2282,7 +2368,7 @@ mod tests {
     async fn test_playlist_bidirectional_navigation() {
         let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
         let (_event_tx, audio_event_rx) = unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5);
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5, Default::default());
 
         let tracks = vec![
             make_test_track(0, "Track 0"),

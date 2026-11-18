@@ -105,8 +105,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Запуск PlayerService в Tokio рантайме
-    let (player_cmd_tx, player_event_rx) =
-        PlayerService::spawn(api_client, audio_cmd_tx, audio_event_rx, initial_volume);
+    let smtc: core::smtc::SharedSmtc = Default::default();
+    let (player_cmd_tx, player_event_rx) = PlayerService::spawn(
+        api_client,
+        audio_cmd_tx,
+        audio_event_rx,
+        initial_volume,
+        smtc.clone(),
+    );
 
     // Восстанавливаем последний прослушанный трек и контекст очереди из конфигурации (на паузе)
     if let Some(mut last_track) = config.last_track {
@@ -142,7 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start_in_tray = args.iter().any(|a| a == "--tray" || a == "--minimized");
 
     // Запуск GUI приложения eframe/egui
-    ui::run_desktop_app(player_cmd_tx, player_event_rx, initial_volume, start_in_tray)?;
+    ui::run_desktop_app(
+        player_cmd_tx,
+        player_event_rx,
+        initial_volume,
+        start_in_tray,
+        smtc,
+    )?;
     Ok(())
 }
 

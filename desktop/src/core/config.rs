@@ -102,6 +102,14 @@ pub fn save_volume(volume: f32) {
     save_config(&config);
 }
 
+/// Точечно меняет одно поле конфига поверх актуальных данных с диска.
+/// Не перезаписывает поля, сохранённые другими писателями (громкость, Last.fm, трек).
+pub fn update_config<F: FnOnce(&mut AppConfig)>(f: F) {
+    let mut config = load_config();
+    f(&mut config);
+    save_config(&config);
+}
+
 /// Сохраняет последний трек, позицию прослушивания и треки плейлиста
 pub fn save_last_track_state(
     track: Option<&Track>,

@@ -13,6 +13,61 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::core::api::Track;
 use crate::core::audio::PlayerCommand;
 
+/// Общий хэндл медиаконтроллера.
+///
+/// На Linux (`zbus`/MPRIS) контроллер создаётся в `PlayerService` и живёт в `Arc<Mutex<_>>`,
+/// чтобы громкость публиковалась из сервиса (он работает и без кадров UI).
+/// На остальных ОС — пустая заглушка: Windows-контроллер `!Send` (COM) и живёт только в UI.
+#[cfg(target_os = "linux")]
+pub type SharedSmtc = Arc<std::sync::Mutex<Option<SmtcService>>>;
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Default)]
+pub struct SharedSmtc;
+
+/// Единственная точка публикации громкости в MPRIS (Linux). На остальных ОС — no-op.
+#[cfg(target_os = "linux")]
+pub fn publish_volume(handle: &SharedSmtc, volume: f32) {
+    if let Some(smtc) = handle.lock().unwrap().as_mut() {
+        smtc.set_volume(volume);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn publish_volume(_handle: &SharedSmtc, _volume: f32) {}
+
+/// Проверяет, доступен ли сокет session bus.
+///
+/// `MediaControls::new` на Linux всегда возвращает `Ok` — zbus подключается позже,
+/// в фоновом потоке `attach`, где паникует. Поэтому перед созданием контроллера
+/// пробуем сам сокет: так ретрай при позднем старте шины имеет смысл.
+#[cfg(target_os = "linux")]
+pub fn session_bus_reachable() -> bool {
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    let socket: Option<PathBuf> = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        Ok(addr) => addr
+            .split(';')
+            .find_map(|part| part.strip_prefix("unix:path="))
+            .map(|path| PathBuf::from(path.split(',').next().unwrap_or(path))),
+        Err(_) => std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .map(|dir| PathBuf::from(dir).join("bus")),
+    };
+
+    match socket {
+        Some(path) => UnixStream::connect(path).is_ok(),
+        // Экзотический транспорт (abstract socket и т.п.) проверить дёшево нельзя
+        None => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn session_bus_reachable() -> bool {
+    false
+}
+
 /// Сервис интеграции с Windows SMTC (System Media Transport Controls).
 /// Позволяет управлять воспроизведением через аппаратные медиаклавиши клавиатуры,
 /// кнопки Bluetooth-гарнитур / наушников, экран блокировки Windows и системный оверлей громкости.
@@ -213,8 +268,18 @@ impl SmtcService {
         }
     }
 
-    /// Синхронизирует текущую громкость в системный контроллер (MPRIS)
+    /// Синхронизирует текущую громкость в системный контроллер (только MPRIS/Linux:
+    /// в Windows-бэкенде souvlaki свойства громкости нет)
     pub fn set_volume(&mut self, volume: f32) {
-        let _ = self.controls.set_volume(volume as f64);
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(e) = self.controls.set_volume(volume as f64) {
+                eprintln!("[WARN] MPRIS set_volume: {e}");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = volume;
+        }
     }
 }
