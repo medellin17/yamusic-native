@@ -2,7 +2,7 @@
 confidence: high
 status: active
 valid_from: 2026-10-11
-last_verified: 2026-11-18
+last_verified: 2026-11-19
 ---
 
 # YaMusic HUD — Индекс документации и архитектуры
@@ -20,11 +20,14 @@ last_verified: 2026-11-18
 | [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md) | Архитектурные инварианты, протоколы авторизации и безопасность |
 | [AGENTS.md](AGENTS.md) | Локальные правила, стек, команды и инварианты для AI-агентов |
 | [CHANGELOG.md](CHANGELOG.md) | История изменений и релизов проекта |
+| [ROADMAP.md](ROADMAP.md) | Следующий этап после 24 карточек: P0-баги, быстрые победы, крупные фичи |
 | [.context/PLAN_REVIEW.md](.context/PLAN_REVIEW.md) | Отчёт стресс-тестирования плана по скиллу `plan-reviewer` |
 
 ## 💻 Команды CLI
 
 - `cargo run -p yamusic-desktop` — запуск полноценного нативного клиента на Rust (Windows & Linux).
+- `cargo run -p yamusic-desktop -- --auth-url` — получить OAuth-ссылку для входа.
+- `cargo run -p yamusic-desktop -- --set-token <token>` — сохранить токен без GUI.
 - `cargo run -p yamusic-desktop -- --wave-smoke` — smoke-тест API клиента и Моей Волны.
 - `cargo run -p yamusic-desktop -- --play-smoke` — полный сквозной smoke-тест автономного аудиодвижка (загрузка потока, WASAPI/PipeWire, автопереключение треков).
 - `cargo run -p yamusic-hud` — запуск Always-On-Display стеклянного виджета-оверлея (Windows).

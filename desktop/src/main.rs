@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         attach_console();
         let token = &args[2];
         auth::save_token(token)?;
+        core::config::clear_cached_liked_tracks();
         println!("[OK] Токен успешно сохранен в: {}", auth::get_token_file_path().display());
         return Ok(());
     }
@@ -70,39 +71,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("[OK] Аудиодвижок rodio запущен (громкость: {:.0}%).", initial_volume * 100.0);
 
-    // Инициализация API клиента: сначала ищем сохраненный токен, затем LevelDB
+    // Инициализация API клиента: сначала ищем сохраненный токен, затем LevelDB.
+    // Фактическую валидацию токена и событие AuthStateChanged выполняет PlayerService.
     let token = auth::get_best_token();
-    let api_client = token.as_ref().map(|t| YandexApiClient::new(t.clone()));
-
-    if let Some(client) = api_client.clone() {
-        tokio::spawn(async move {
-            let mut status_res = client.get_account_status().await;
-            // Если при старте возникла сетевая задержка — ретрай через 600мс
-            if status_res.is_err() {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                status_res = client.get_account_status().await;
-            }
-
-            match status_res {
-                Ok(status) => {
-                    println!(
-                        "[OK] Пользователь: {} (Плюс: {})",
-                        status.account.display_name.as_deref().unwrap_or("Пользователь"),
-                        status.plus.as_ref().map(|p| p.has_plus).unwrap_or(false)
-                    );
-                }
-                Err(e) => {
-                    if e.is_auth_error() {
-                        println!("[WARN] OAuth токен недействителен (401 Unauthorized).");
-                        println!("       Для обновления используйте: yamusic-desktop --auth-url");
-                    }
-                }
-            }
-        });
-    } else {
-        println!("[WARN] OAuth токен не найден.");
-        println!("       Используйте yamusic-desktop --auth-url и --set-token <token>");
-    }
+    let initial_authenticated = token.is_some();
+    let api_client = token.map(YandexApiClient::new);
 
     // Запуск PlayerService в Tokio рантайме
     let smtc: core::smtc::SharedSmtc = Default::default();
@@ -145,7 +118,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let start_in_tray = args.iter().any(|a| a == "--tray" || a == "--minimized");
+    // Без токена окно должно быть видимым, иначе onboarding не покажется.
+    // На Linux трея пока нет, поэтому скрытый старт оставил бы процесс без окна.
+    let start_in_tray = cfg!(target_os = "windows")
+        && initial_authenticated
+        && args.iter().any(|a| a == "--tray" || a == "--minimized");
 
     // Запуск GUI приложения eframe/egui
     ui::run_desktop_app(
@@ -153,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         player_event_rx,
         initial_volume,
         start_in_tray,
+        initial_authenticated,
         smtc,
     )?;
     Ok(())

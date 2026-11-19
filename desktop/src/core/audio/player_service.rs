@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender as StdSender;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -31,6 +32,10 @@ pub enum PlayerCommand {
     SetVolume(f32),
     /// Перемотать текущий трек на указанную позицию
     Seek(Duration),
+    /// Установить OAuth-токен Яндекс Музыки (валидируется через /account/status)
+    SetAuthToken(String),
+    /// Сбросить текущую сессию без удаления сохранённого токена (для повторного входа)
+    InvalidateAuth,
     /// Загрузить список любимых треков из коллекции
     LoadLikedTracks,
     /// Загрузить список пользовательских плейлистов профиля
@@ -133,9 +138,14 @@ pub enum PlayerCommand {
         track_id: String,
         bytes: Vec<u8>,
     },
-    /// Внутренняя команда: синхронизация загруженных любимых треков в кэш сервиса
+    /// Внутренняя команда: синхронизация загруженных любимых треков в кэш сервиса.
+    /// `epoch` защищает от применения результата после смены аккаунта.
     #[doc(hidden)]
-    InternalLikedLoaded(Vec<Track>),
+    InternalLikedLoaded {
+        tracks: Vec<Track>,
+        epoch: u64,
+        had_cache: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -250,6 +260,13 @@ pub enum PlayerEvent {
     PositionUpdated(Duration),
     /// Изменен уровень громкости
     VolumeChanged(f32),
+    /// Изменилось состояние авторизации Яндекс Музыки
+    AuthStateChanged {
+        authenticated: bool,
+        display_name: Option<String>,
+        has_plus: bool,
+        error: Option<String>,
+    },
     /// Текстовый статус для отображения в UI
     StatusChanged(String),
     /// Обновлено состояние очереди и истории воспроизведения
@@ -305,6 +322,16 @@ fn should_save_volume(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t) >= VOLUME_SAVE_INTERVAL)
 }
 
+/// Нормализует вставленный пользователем OAuth-токен: убирает пробелы и пустые строки.
+fn normalize_auth_token(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
 /// Сервис воспроизведения музыки: оркестрирует очередь «Моей Волны»,
 /// сетевую фоновую загрузку в Tokio и синхронный аудиопоток rodio.
 pub struct PlayerService {
@@ -342,6 +369,9 @@ pub struct PlayerService {
     smtc: crate::core::smtc::SharedSmtc,
     last_volume_save: Option<Instant>,
     pending_volume_save: bool,
+    /// Поколение авторизации: старые фоновые задачи не должны применять результаты
+    /// после смены/сброса аккаунта.
+    auth_epoch: std::sync::Arc<AtomicU64>,
 
     lastfm_client: Option<crate::core::scrobbler::LastFmClient>,
     lastfm_session_key: Option<String>,
@@ -383,6 +413,7 @@ impl PlayerService {
             .map(|(k, s)| crate::core::scrobbler::LastFmClient::new(k, s));
         let lastfm_session_key = cfg.lastfm_session_key;
         let lastfm_enabled = cfg.lastfm_enabled;
+        let auth_epoch = std::sync::Arc::new(AtomicU64::new(0));
 
         let mut service = Self {
             api_client,
@@ -418,11 +449,94 @@ impl PlayerService {
             smtc,
             last_volume_save: None,
             pending_volume_save: false,
+            auth_epoch: auth_epoch.clone(),
             lastfm_client,
             lastfm_session_key,
             lastfm_enabled,
             scrobble_tracker: None,
         };
+
+        // Проверяем сохранённый токен в фоне: UI должен узнать фактическое состояние
+        // авторизации, не блокируя запуск окна и аудиодвижка.
+        {
+            let auth_api = service.api_client.clone();
+            let auth_event_tx = service.event_tx.clone();
+            let auth_cmd_tx = service.self_cmd_tx.clone();
+            let auth_epoch = service.auth_epoch.clone();
+            tokio::spawn(async move {
+                let Some(api) = auth_api else {
+                    println!("[WARN] OAuth токен не найден. Войдите в приложении или используйте --set-token.");
+                    let _ = auth_event_tx.send(PlayerEvent::AuthStateChanged {
+                        authenticated: false,
+                        display_name: None,
+                        has_plus: false,
+                        error: None,
+                    });
+                    return;
+                };
+
+                let epoch = auth_epoch.load(Ordering::SeqCst);
+
+                // Один ретрай только на сетевую задержку: 401 повторять бессмысленно.
+                let mut status_res = api.get_account_status().await;
+                if let Err(e) = &status_res {
+                    if !e.is_auth_error() {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        status_res = api.get_account_status().await;
+                    }
+                }
+
+                // Пока проверяли старый токен, пользователь мог сбросить сессию
+                // или войти заново. Устаревший результат применять нельзя.
+                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+
+                match status_res {
+                    Ok(status) => {
+                        let display_name = status.account.display_name.clone();
+                        let has_plus = status.plus.as_ref().map(|p| p.has_plus).unwrap_or(false);
+                        println!(
+                            "[OK] Пользователь: {} (Плюс: {})",
+                            display_name.as_deref().unwrap_or("Пользователь"),
+                            has_plus
+                        );
+                        let _ = auth_event_tx.send(PlayerEvent::AuthStateChanged {
+                            authenticated: true,
+                            display_name,
+                            has_plus,
+                            error: None,
+                        });
+                    }
+                    Err(e) if e.is_auth_error() => {
+                        println!("[WARN] OAuth токен недействителен (401 Unauthorized).");
+                        // Убираем невалидный клиент, иначе неудачный повторный вход
+                        // может ошибочно вернуть пользователя в основной UI.
+                        let _ = auth_cmd_tx.send(PlayerCommand::InvalidateAuth);
+                        let _ = auth_event_tx.send(PlayerEvent::AuthStateChanged {
+                            authenticated: false,
+                            display_name: None,
+                            has_plus: false,
+                            error: Some(
+                                "Сессия истекла. Войдите в Яндекс Музыку заново.".to_string(),
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[WARN] Не удалось проверить OAuth токен: {e}");
+                        let _ = auth_event_tx.send(PlayerEvent::AuthStateChanged {
+                            authenticated: true,
+                            display_name: None,
+                            has_plus: false,
+                            error: Some(
+                                "Нет связи с Яндекс Музыкой. Проверьте интернет и войдите заново."
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+            });
+        }
 
         if lastfm_enabled {
             let self_cmd = cmd_tx.clone();
@@ -640,11 +754,108 @@ impl PlayerService {
             PlayerCommand::Seek(pos) => {
                 let _ = self.audio_cmd_tx.send(AudioCommand::Seek(pos));
             }
+            PlayerCommand::InvalidateAuth => {
+                self.auth_epoch.fetch_add(1, Ordering::SeqCst);
+                self.api_client = None;
+                self.cached_liked_tracks = None;
+                self.liked_track_ids.clear();
+                crate::core::config::clear_cached_liked_tracks();
+                if let Err(e) = crate::core::auth::delete_token() {
+                    eprintln!("[WARN] Не удалось удалить сохранённый токен: {e}");
+                    let _ = self.event_tx.send(PlayerEvent::AuthStateChanged {
+                        authenticated: false,
+                        display_name: None,
+                        has_plus: false,
+                        error: Some(format!(
+                            "Не удалось удалить сохранённый токен: {e}"
+                        )),
+                    });
+                }
+            }
+            PlayerCommand::SetAuthToken(raw_token) => {
+                self.auth_epoch.fetch_add(1, Ordering::SeqCst);
+                let Some(token) = normalize_auth_token(&raw_token) else {
+                    let _ = self.event_tx.send(PlayerEvent::AuthStateChanged {
+                        authenticated: false,
+                        display_name: None,
+                        has_plus: false,
+                        error: Some("Вставьте OAuth-токен Яндекс Музыки".to_string()),
+                    });
+                    return;
+                };
+
+                let client = YandexApiClient::new(token.clone());
+                match client.get_account_status().await {
+                    Ok(status) => {
+                        let display_name = status.account.display_name.clone();
+                        let has_plus = status.plus.as_ref().map(|p| p.has_plus).unwrap_or(false);
+
+                        let save_warning = match crate::core::auth::save_token(&token) {
+                            Ok(()) => None,
+                            Err(e) => {
+                                eprintln!("[WARN] Не удалось сохранить OAuth-токен: {e}");
+                                Some(format!("Вход выполнен, но токен не сохранён: {e}"))
+                            }
+                        };
+
+                        self.api_client = Some(client);
+                        // Кэш лайков не привязан к uid: после явного входа сбрасываем его,
+                        // чтобы не показать коллекцию предыдущего аккаунта.
+                        self.cached_liked_tracks = None;
+                        self.liked_track_ids.clear();
+                        crate::core::config::clear_cached_liked_tracks();
+
+                        println!(
+                            "[OK] Вход выполнен: {} (Плюс: {})",
+                            display_name.as_deref().unwrap_or("Пользователь"),
+                            has_plus
+                        );
+
+                        let _ = self.event_tx.send(PlayerEvent::AuthStateChanged {
+                            authenticated: true,
+                            display_name: display_name.clone(),
+                            has_plus,
+                            error: save_warning.clone(),
+                        });
+                        let status_message = match &save_warning {
+                            Some(warning) => warning.clone(),
+                            None => format!(
+                                "Вход выполнен: {}",
+                                display_name.as_deref().unwrap_or("Пользователь")
+                            ),
+                        };
+                        let _ = self
+                            .event_tx
+                            .send(PlayerEvent::StatusChanged(status_message));
+
+                        // Подтягиваем библиотеку сразу после входа, не дожидаясь перезапуска.
+                        let _ = self.self_cmd_tx.send(PlayerCommand::LoadLikedTracks);
+                        let _ = self.self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                    }
+                    Err(e) => {
+                        let message = if e.is_auth_error() {
+                            "Токен недействителен или истёк. Получите новый и попробуйте снова.".to_string()
+                        } else {
+                            "Нет связи с Яндекс Музыкой. Проверьте интернет и повторите.".to_string()
+                        };
+                        eprintln!("[WARN] Проверка OAuth-токена не удалась: {message}");
+
+                        let _ = self.event_tx.send(PlayerEvent::AuthStateChanged {
+                            authenticated: self.api_client.is_some(),
+                            display_name: None,
+                            has_plus: false,
+                            error: Some(message),
+                        });
+                    }
+                }
+            }
             PlayerCommand::LoadLikedTracks => {
-                let has_cache = self.cached_liked_tracks.is_some();
-                if let Some(tracks) = &self.cached_liked_tracks {
-                    // МГНОВЕННАЯ ОТДАЧА ИЗ ДИСКОВОГО/RAM КЭША (0 мс)
-                    let _ = self.event_tx.send(PlayerEvent::LikedTracksLoaded(tracks.clone()));
+                let has_cache = self.cached_liked_tracks.is_some() && self.api_client.is_some();
+                if self.api_client.is_some() {
+                    if let Some(tracks) = &self.cached_liked_tracks {
+                        // МГНОВЕННАЯ ОТДАЧА ИЗ ДИСКОВОГО/RAM КЭША (0 мс)
+                        let _ = self.event_tx.send(PlayerEvent::LikedTracksLoaded(tracks.clone()));
+                    }
                 }
 
                 // Фоновая тихая синхронизация с сетью
@@ -652,6 +863,8 @@ impl PlayerService {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         if !has_cache {
                             let _ = event_tx.send(PlayerEvent::StatusChanged(
@@ -661,16 +874,14 @@ impl PlayerService {
                         if let Ok(status) = api_clone.get_account_status().await {
                             let uid = status.account.uid;
                             if let Ok(tracks) = api_clone.get_liked_tracks(uid).await {
-                                let count = tracks.len();
-                                crate::core::config::save_cached_liked_tracks(&tracks);
-                                let _ = self_cmd_tx.send(PlayerCommand::InternalLikedLoaded(tracks.clone()));
-                                let _ = event_tx.send(PlayerEvent::LikedTracksLoaded(tracks));
-                                if !has_cache {
-                                    let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
-                                        "Загружено {} треков коллекции",
-                                        count
-                                    )));
+                                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                    return;
                                 }
+                                let _ = self_cmd_tx.send(PlayerCommand::InternalLikedLoaded {
+                                    tracks,
+                                    epoch,
+                                    had_cache: has_cache,
+                                });
                             }
                         }
                     });
@@ -680,6 +891,8 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged(
                             "Загрузка ваших плейлистов...".to_string(),
@@ -705,6 +918,9 @@ impl PlayerService {
                                             full_playlists.push(item);
                                         }
                                     }
+                                    if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                        return;
+                                    }
                                     full_playlists.sort_by_key(|(idx, _)| *idx);
                                     let full_playlists: Vec<crate::core::api::Playlist> = full_playlists.into_iter().map(|(_, pl)| pl).collect();
                                     let count = full_playlists.len();
@@ -728,6 +944,8 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged(
                             "Загрузка сохраненных альбомов...".to_string(),
@@ -736,6 +954,9 @@ impl PlayerService {
                             let uid = status.account.uid;
                             match api_clone.get_liked_albums(uid).await {
                                 Ok(albums) => {
+                                    if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                        return;
+                                    }
                                     let count = albums.len();
                                     let _ = event_tx.send(PlayerEvent::LikedAlbumsLoaded(albums));
                                     let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
@@ -757,6 +978,8 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged(
                             "Загрузка треков плейлиста...".to_string(),
@@ -765,6 +988,9 @@ impl PlayerService {
                             let uid = status.account.uid;
                             match api_clone.get_playlist_by_kind(uid, kind).await {
                                 Ok(playlist) => {
+                                    if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                        return;
+                                    }
                                     let tracks = playlist.clone().into_tracks();
                                     let count = tracks.len();
                                     let _ = event_tx.send(PlayerEvent::PlaylistDetailsLoaded {
@@ -903,12 +1129,17 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged(
                             "Загрузка подборок дня...".to_string(),
                         ));
                         match api_clone.get_personal_playlists().await {
                             Ok(playlists) => {
+                                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                    return;
+                                }
                                 let count = playlists.len();
                                 let _ = event_tx.send(PlayerEvent::PersonalPlaylistsLoaded(playlists));
                                 let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
@@ -930,6 +1161,8 @@ impl PlayerService {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let title = playlist.data.title.clone();
                         let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
@@ -937,6 +1170,9 @@ impl PlayerService {
                         )));
                         match api_clone.get_generated_playlist_tracks(&playlist).await {
                             Ok(tracks) => {
+                                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                    return;
+                                }
                                 let count = tracks.len();
                                 if play_now && !tracks.is_empty() {
                                     let _ = self_cmd_tx.send(PlayerCommand::PlayTrackList {
@@ -1143,12 +1379,17 @@ impl PlayerService {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Создание плейлиста «{title}»...")));
                         if let Ok(status) = api_clone.get_account_status().await {
                             let uid = status.account.uid;
                             match api_clone.create_playlist(uid, &title, PlaylistVisibility::Public).await {
                                 Ok(playlist) => {
+                                    if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                        return;
+                                    }
                                     let _ = event_tx.send(PlayerEvent::PlaylistCreated(playlist));
                                     let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
                                     let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Плейлист «{title}» создан!")));
@@ -1166,6 +1407,8 @@ impl PlayerService {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         if let Ok(status) = api_clone.get_account_status().await {
                             let uid = status.account.uid;
@@ -1175,6 +1418,9 @@ impl PlayerService {
                                     let at = 0;
                                     match api_clone.add_track_to_playlist(uid, kind, rev, at, track_id, album_id).await {
                                         Ok(updated_pl) => {
+                                            if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                                return;
+                                            }
                                             let title = updated_pl.title.clone();
                                             let _ = event_tx.send(PlayerEvent::TrackAddedToPlaylist { kind, track_id });
                                             let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
@@ -1200,6 +1446,8 @@ impl PlayerService {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
                     let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         if let Ok(status) = api_clone.get_account_status().await {
                             let uid = status.account.uid;
@@ -1210,6 +1458,9 @@ impl PlayerService {
                                     if !positions.is_empty() {
                                         match api_clone.remove_track_positions_from_playlist(uid, kind, rev, &positions).await {
                                             Ok(updated_pl) => {
+                                                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                                    return;
+                                                }
                                                 let title = updated_pl.title.clone();
                                                 let _ = event_tx.send(PlayerEvent::TrackRemovedFromPlaylist { kind, track_id });
                                                 let _ = self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
@@ -1235,6 +1486,8 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
                         let _ = event_tx.send(PlayerEvent::StatusChanged("Загрузка ваших любимых исполнителей...".to_string()));
                         match api_clone.get_account_status().await {
@@ -1242,6 +1495,9 @@ impl PlayerService {
                                 let uid = status.account.uid;
                                 match api_clone.get_liked_artists(uid).await {
                                     Ok(artists) => {
+                                        if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                            return;
+                                        }
                                         let count = artists.len();
                                         let _ = event_tx.send(PlayerEvent::LikedArtistsLoaded(artists));
                                         let _ = event_tx.send(PlayerEvent::StatusChanged(format!("Загружено {count} исполнителей")));
@@ -1337,7 +1593,14 @@ impl PlayerService {
                     self.broadcast_queue_state();
                 }
             }
-            PlayerCommand::InternalLikedLoaded(tracks) => {
+            PlayerCommand::InternalLikedLoaded {
+                tracks,
+                epoch,
+                had_cache,
+            } => {
+                if self.auth_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
                 if let Some(cur) = &mut self.current_track {
                     let cur_id = cur.id_string();
                     if let Some(found) = tracks.iter().find(|t| t.id_string() == cur_id) {
@@ -1346,8 +1609,16 @@ impl PlayerService {
                         cur.disclaimers = found.disclaimers.clone();
                     }
                 }
+                let count = tracks.len();
                 self.liked_track_ids = tracks.iter().map(|t| t.id_string()).collect();
-                self.cached_liked_tracks = Some(tracks);
+                self.cached_liked_tracks = Some(tracks.clone());
+                crate::core::config::save_cached_liked_tracks(&tracks);
+                let _ = self.event_tx.send(PlayerEvent::LikedTracksLoaded(tracks));
+                if !had_cache {
+                    let _ = self.event_tx.send(PlayerEvent::StatusChanged(format!(
+                        "Загружено {count} треков коллекции"
+                    )));
+                }
             }
             PlayerCommand::DownloadTrack(track) => {
                 let track_id = track.id_string();
@@ -2323,6 +2594,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_normalize_auth_token() {
+        assert_eq!(
+            normalize_auth_token("  y0__test_token\n"),
+            Some("y0__test_token".to_string())
+        );
+        assert_eq!(normalize_auth_token("   \n\t"), None);
+        assert_eq!(normalize_auth_token(""), None);
     }
 
     #[test]

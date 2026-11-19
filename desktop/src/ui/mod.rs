@@ -31,6 +31,7 @@ pub fn run_desktop_app(
     player_event_rx: UnboundedReceiver<PlayerEvent>,
     initial_volume: f32,
     start_in_tray: bool,
+    initial_authenticated: bool,
     smtc: crate::core::smtc::SharedSmtc,
 ) -> eframe::Result {
     let icon_bytes = include_bytes!("../../../hud/assets/icon_48x48.png");
@@ -75,6 +76,7 @@ pub fn run_desktop_app(
                 player_cmd_tx,
                 player_event_rx,
                 initial_volume,
+                initial_authenticated,
                 smtc,
             )))
         }),
@@ -239,6 +241,16 @@ pub struct DesktopApp {
     hud_volume_toast: Option<Instant>,
     saved_unmute_volume: f32,
     yandex_icon_texture: Option<TextureHandle>,
+
+    // Авторизация Яндекс Музыки
+    is_authenticated: bool,
+    account_name: Option<String>,
+    has_plus: bool,
+    auth_token_input: String,
+    auth_error: Option<String>,
+    is_authenticating: bool,
+    auth_url: String,
+    auth_link_copied_at: Option<Instant>,
 
     // Активный раздел
     active_tab: Tab,
@@ -515,6 +527,7 @@ impl DesktopApp {
         player_cmd_tx: UnboundedSender<PlayerCommand>,
         player_event_rx: UnboundedReceiver<PlayerEvent>,
         initial_volume: f32,
+        initial_authenticated: bool,
         smtc: crate::core::smtc::SharedSmtc,
     ) -> Self {
         // Запускаем фоновую синхронизацию любимых треков, пользовательских плейлистов и получение очереди
@@ -608,6 +621,14 @@ impl DesktopApp {
             hud_volume_toast: None,
             saved_unmute_volume: if initial_volume > 0.05 { initial_volume } else { 0.7 },
             yandex_icon_texture: None,
+            is_authenticated: initial_authenticated,
+            account_name: None,
+            has_plus: false,
+            auth_token_input: String::new(),
+            auth_error: None,
+            is_authenticating: false,
+            auth_url: crate::core::auth::get_oauth_authorize_url(),
+            auth_link_copied_at: None,
             active_tab: Tab::MyWave,
             status_text: "Синхронизация библиотеки...".to_string(),
             menu_was_open: false,
@@ -655,6 +676,47 @@ impl DesktopApp {
     #[cfg(not(target_os = "linux"))]
     fn with_smtc<R>(&mut self, f: impl FnOnce(&mut crate::core::smtc::SmtcService) -> R) -> Option<R> {
         self.smtc.as_mut().map(f)
+    }
+
+    /// Сбрасывает всё, что привязано к аккаунту, при выходе/смене сессии.
+    /// Очередь, история и текущий трек не трогаются: звук может продолжаться.
+    fn reset_account_scoped_state(&mut self) {
+        self.liked_tracks.clear();
+        self.liked_track_ids.clear();
+        self.user_playlists.clear();
+        self.selected_playlist = None;
+        self.liked_albums.clear();
+        self.liked_artists.clear();
+        self.selected_album = None;
+        self.selected_artist = None;
+        self.artist_show_all_tracks = false;
+        self.personal_playlists.clear();
+        self.selected_personal_playlist = None;
+
+        self.collection_loaded = false;
+        self.playlists_loaded = false;
+        self.albums_loaded = false;
+        self.artists_loaded = false;
+        self.personal_loaded = false;
+
+        self.is_loading_collection = false;
+        self.is_loading_playlists = false;
+        self.is_loading_albums = false;
+        self.is_loading_artists = false;
+        self.is_loading_personal = false;
+        self.is_loading_personal_tracks = false;
+        self.is_loading_details = false;
+        self.is_loading_playlist_details = false;
+
+        // Снапшоты навигации содержат выбранные плейлисты/подборки прошлого аккаунта.
+        self.nav_back_stack.clear();
+        self.nav_forward_stack.clear();
+        self.pending_alt_nav
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.collection_subtab = CollectionSubTab::Liked;
+
+        self.account_name = None;
+        self.has_plus = false;
     }
 
     fn capture_nav_snapshot(&self) -> NavSnapshot {
@@ -1972,6 +2034,25 @@ impl eframe::App for DesktopApp {
 
         // Читаем входящие события из аудиосервиса
         while let Ok(event) = self.player_event_rx.try_recv() {
+            // Пока идёт онбординг, не применяем данные прошлого аккаунта.
+            let account_scoped = match &event {
+                PlayerEvent::LikedTracksLoaded(_)
+                | PlayerEvent::UserPlaylistsLoaded(_)
+                | PlayerEvent::LikedAlbumsLoaded(_)
+                | PlayerEvent::LikedArtistsLoaded(_)
+                | PlayerEvent::PlaylistCreated(_)
+                | PlayerEvent::TrackAddedToPlaylist { .. }
+                | PlayerEvent::TrackRemovedFromPlaylist { .. }
+                | PlayerEvent::PlaylistDetailsLoaded { .. }
+                | PlayerEvent::PersonalPlaylistsLoaded(_)
+                | PlayerEvent::GeneratedPlaylistTracksLoaded { .. }
+                | PlayerEvent::LikeStatusChanged { .. } => true,
+                _ => false,
+            };
+            if !self.is_authenticated && account_scoped {
+                continue;
+            }
+
             match event {
                 PlayerEvent::TrackStarted { track, duration } => {
                     self.current_artist = track.artist_names();
@@ -2047,6 +2128,49 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::VolumeChanged(v) => {
                     // Публикацию в MPRIS выполняет PlayerService (он работает и в фоне)
                     self.volume = v;
+                }
+                PlayerEvent::AuthStateChanged {
+                    authenticated,
+                    display_name,
+                    has_plus,
+                    error,
+                } => {
+                    self.is_authenticated = authenticated;
+                    self.is_authenticating = false;
+                    if authenticated {
+                        // Сетевой сбой не должен стирать уже подтверждённые имя и Плюс.
+                        if display_name.is_some() || error.is_none() {
+                            self.has_plus = has_plus;
+                        }
+                    } else {
+                        self.has_plus = false;
+                    }
+                    if let Some(name) = display_name {
+                        self.account_name = Some(name);
+                    }
+
+                    if authenticated {
+                        self.auth_token_input.clear();
+                        self.auth_error = error.clone();
+                        if let Some(err) = &self.auth_error {
+                            self.status_text = format!("Аккаунт: {err}");
+                        } else {
+                            self.status_text = format!(
+                                "Вход выполнен: {}",
+                                self.account_name.as_deref().unwrap_or("Пользователь")
+                            );
+                        }
+                    } else {
+                        self.reset_account_scoped_state();
+                        self.auth_error = error;
+                        if let Some(err) = &self.auth_error {
+                            self.status_text = err.clone();
+                        }
+                        // Если приложение стартовало свёрнутым с недействительным токеном,
+                        // показываем окно с экраном входа.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                 }
                 PlayerEvent::UserPlaylistsLoaded(playlists) => {
                     self.user_playlists = playlists;
@@ -2190,6 +2314,18 @@ impl eframe::App for DesktopApp {
                     self.is_loading_collection = false;
                 }
             }
+        }
+
+        // Без авторизации показываем онбординг вместо основного интерфейса.
+        if !self.is_authenticated {
+            if self.window_mode != WindowMode::Full {
+                self.switch_to_full(ctx);
+            }
+            self.render_auth_screen(ctx);
+            // Экран входа не должен зависеть от ввода пользователя: события сервиса
+            // (например, ошибка проверки) должны обрабатываться и в простое.
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
         }
 
         // Горячая клавиша F11 — мгновенное переключение Полный плеер <-> HUD
@@ -4856,6 +4992,11 @@ impl eframe::App for DesktopApp {
                                     }
                                 }
                                 CollectionSubTab::Albums => {
+                                    if !self.albums_loaded && !self.is_loading_albums {
+                                        self.is_loading_albums = true;
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadLikedAlbums);
+                                    }
+
                                     // Экран со списком сохраненных альбомов пользователя
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -5851,6 +5992,98 @@ impl eframe::App for DesktopApp {
 
                                     ui.add_space(20.0);
 
+                                    // Блок: Аккаунт Яндекс Музыки
+                                    let account_name = self
+                                        .account_name
+                                        .clone()
+                                        .unwrap_or_else(|| "Пользователь".to_string());
+                                    let has_plus = self.has_plus;
+                                    let auth_error = self.auth_error.clone();
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("👤 Аккаунт Яндекс Музыки")
+                                                .font(FontId::proportional(15.0))
+                                                .color(Color32::from_rgb(255, 204, 0))
+                                                .strong(),
+                                        );
+                                        ui.add_space(8.0);
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Пользователь:")
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::from_rgb(170, 175, 190)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&account_name)
+                                                    .font(FontId::proportional(13.0))
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            );
+
+                                            ui.add_space(10.0);
+
+                                            let (badge, color) = if has_plus {
+                                                ("Плюс активен", Color32::from_rgb(100, 220, 100))
+                                            } else {
+                                                ("Без Плюса", Color32::from_rgb(180, 180, 190))
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(badge)
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(color),
+                                            );
+                                        });
+
+                                        if let Some(err) = &auth_error {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("⚠ {err}"))
+                                                    .font(FontId::proportional(11.5))
+                                                    .color(Color32::from_rgb(255, 120, 100)),
+                                            );
+                                        }
+
+                                        ui.add_space(8.0);
+
+                                        let relogin_btn = egui::Button::new(
+                                            egui::RichText::new("🔑  Войти заново")
+                                                .font(FontId::proportional(11.5))
+                                                .color(Color32::from_rgb(255, 204, 0)),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(255, 204, 0, 18))
+                                        .rounding(Rounding::same(6.0));
+
+                                        if ui
+                                            .add(relogin_btn)
+                                            .on_hover_text(
+                                                "Выйти из текущего аккаунта и вернуться к экрану входа",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.is_authenticated = false;
+                                            self.reset_account_scoped_state();
+                                            self.auth_error = None;
+                                            self.auth_token_input.clear();
+                                            let _ = self
+                                                .player_cmd_tx
+                                                .send(PlayerCommand::InvalidateAuth);
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Токен хранится локально и не отображается в интерфейсе.\n\
+                                                 Смена аккаунта: «Войти заново» или --set-token + перезапуск.",
+                                            )
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::from_rgb(140, 145, 160)),
+                                        );
+                                    });
+
+                                    ui.add_space(16.0);
+
                                     // Блок: Системная интеграция Windows
                                     ui.group(|ui| {
                                         ui.set_width(ui.available_width());
@@ -6191,6 +6424,204 @@ impl eframe::App for DesktopApp {
 }
 
 impl DesktopApp {
+    /// Полноэкранный онбординг для первого запуска без OAuth-токена.
+    fn render_auth_screen(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(14, 15, 19)))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.10).clamp(16.0, 80.0));
+
+                    let card = egui::Frame::none()
+                        .fill(Color32::from_rgb(24, 25, 32))
+                        .rounding(Rounding::same(18.0))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                        ))
+                        .inner_margin(egui::Margin::same(28.0));
+
+                    card.show(ui, |ui| {
+                        ui.set_width(520.0);
+
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("🎵")
+                                    .font(FontId::proportional(30.0))
+                                    .color(Color32::from_rgb(255, 204, 0)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Яндекс Музыка")
+                                    .font(FontId::proportional(24.0))
+                                    .color(Color32::from_rgb(255, 204, 0))
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new("Вход в аккаунт")
+                                    .font(FontId::proportional(16.0))
+                                    .color(Color32::WHITE),
+                            );
+                        });
+
+                        ui.add_space(16.0);
+
+                        ui.label(
+                            egui::RichText::new(
+                                "Для воспроизведения нужен доступ к вашему аккаунту. Это одноразовая \
+                                 авторизация: приложение не хранит пароль и не получает доступ к нему.",
+                            )
+                            .font(FontId::proportional(13.0))
+                            .color(Color32::from_rgb(175, 180, 195)),
+                        );
+
+                        ui.add_space(12.0);
+
+                        let open_btn = egui::Button::new(
+                            egui::RichText::new("🌐  Открыть страницу входа")
+                                .font(FontId::proportional(14.0))
+                                .color(Color32::from_rgb(20, 20, 24))
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(255, 204, 0))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(240.0, 38.0));
+
+                        ui.vertical_centered(|ui| {
+                            if ui.add(open_btn).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&self.auth_url));
+                            }
+
+                            ui.add_space(6.0);
+
+                            let copy_btn = egui::Button::new(
+                                egui::RichText::new("📋  Скопировать ссылку")
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgb(210, 215, 230)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(200.0, 30.0));
+
+                            if ui.add(copy_btn).clicked() {
+                                ctx.copy_text(self.auth_url.clone());
+                                self.auth_link_copied_at = Some(Instant::now());
+                            }
+
+                            if let Some(t) = self.auth_link_copied_at {
+                                if t.elapsed() < Duration::from_secs(2) {
+                                    ui.label(
+                                        egui::RichText::new("Ссылка скопирована в буфер обмена")
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgb(100, 220, 100)),
+                                    );
+                                    ctx.request_repaint_after(Duration::from_millis(250));
+                                } else {
+                                    self.auth_link_copied_at = None;
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        ui.label(
+                            egui::RichText::new(
+                                "1. Разрешите доступ в браузере.\n\
+                                 2. После возврата скопируйте значение параметра access_token из адресной строки.\n\
+                                 3. Вставьте токен ниже и нажмите «Войти».",
+                            )
+                            .font(FontId::proportional(12.5))
+                            .color(Color32::from_rgb(150, 155, 170)),
+                        );
+
+                        ui.add_space(12.0);
+
+                        let token_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.auth_token_input)
+                                .password(true)
+                                .hint_text("Вставьте access_token (y0__...)")
+                                .font(FontId::monospace(13.0))
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(10.0);
+
+                        let can_submit = !self.is_authenticating
+                            && !self.auth_token_input.trim().is_empty();
+                        let enter_pressed = (token_resp.lost_focus() || token_resp.has_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        let login_btn = egui::Button::new(
+                            egui::RichText::new(if self.is_authenticating {
+                                "Проверяем токен..."
+                            } else {
+                                "Войти"
+                            })
+                            .font(FontId::proportional(14.0))
+                            .color(Color32::WHITE)
+                            .strong(),
+                        )
+                        .fill(Color32::from_rgb(213, 16, 7))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(160.0, 36.0));
+
+                        ui.vertical_centered(|ui| {
+                            if ui.add_enabled(can_submit, login_btn).clicked()
+                                || (enter_pressed && can_submit)
+                            {
+                                self.auth_error = None;
+                                self.is_authenticating = true;
+                                if self
+                                    .player_cmd_tx
+                                    .send(PlayerCommand::SetAuthToken(
+                                        self.auth_token_input.clone(),
+                                    ))
+                                    .is_err()
+                                {
+                                    self.is_authenticating = false;
+                                    self.auth_error = Some(
+                                        "Сервис авторизации недоступен. Перезапустите приложение."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        });
+
+                        if self.is_authenticating {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("Проверяем токен через API Яндекса...")
+                                        .font(FontId::proportional(12.5))
+                                        .color(Color32::from_rgb(255, 204, 0)),
+                                );
+                            });
+                        }
+
+                        if let Some(err) = self.auth_error.clone() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {err}"))
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgb(255, 120, 100)),
+                            );
+                        }
+
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Токен хранится локально и используется только для запросов к API \
+                                 Яндекс Музыки. В логи и интерфейс он не выводится.",
+                            )
+                            .font(FontId::proportional(11.0))
+                            .color(Color32::from_rgb(110, 115, 130)),
+                        );
+                    });
+                });
+            });
+    }
+
     fn render_hud_mode(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = self.app_hwnd {
@@ -7514,7 +7945,7 @@ mod tests {
     fn test_autoscroll_click_to_scroll_and_hold_drag() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = DesktopApp::new(tx, erx, 0.5, Default::default());
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default());
 
         let ctx = egui::Context::default();
         let scroll_rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(500.0, 500.0));

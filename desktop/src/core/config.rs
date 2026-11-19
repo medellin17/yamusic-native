@@ -153,6 +153,14 @@ pub fn save_cached_liked_tracks(tracks: &[Track]) {
     }
 }
 
+/// Удаляет дисковый кэш любимых треков (например, при смене аккаунта)
+pub fn clear_cached_liked_tracks() {
+    let path = get_liked_tracks_cache_path();
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Санитизирует строку для использования в качестве безопасного имени файла на Windows
 pub fn sanitize_filename(name: &str) -> String {
     let forbidden = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
