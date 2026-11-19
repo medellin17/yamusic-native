@@ -25,7 +25,22 @@ pub type SharedSmtc = Arc<std::sync::Mutex<Option<SmtcService>>>;
 #[derive(Clone, Copy, Default)]
 pub struct SharedSmtc;
 
-/// Единственная точка публикации громкости в MPRIS (Linux). На остальных ОС — no-op.
+/// Потокобезопасный мостик в UI: сервис разворачивает и фокусирует окно по MPRIS `Raise`.
+/// `None` в headless-режиме и тестах — вызов становится no-op.
+pub type WakeUi = Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+pub fn wake_ui(wake: &WakeUi) {
+    match wake.lock().unwrap().as_ref() {
+        Some(callback) => {
+            println!("[INFO] MPRIS Raise: фокусирую окно");
+            callback();
+        }
+        None => eprintln!("[WARN] MPRIS Raise: UI-контекст ещё не зарегистрирован"),
+    }
+}
+
+/// Публикация свойств MPRIS (Linux). На остальных ОС — no-op: Windows-контроллер
+/// живёт в UI, потому что COM-типы WinRT не являются `Send`.
 #[cfg(target_os = "linux")]
 pub fn publish_volume(handle: &SharedSmtc, volume: f32) {
     if let Some(smtc) = handle.lock().unwrap().as_mut() {
@@ -35,6 +50,37 @@ pub fn publish_volume(handle: &SharedSmtc, volume: f32) {
 
 #[cfg(not(target_os = "linux"))]
 pub fn publish_volume(_handle: &SharedSmtc, _volume: f32) {}
+
+#[cfg(target_os = "linux")]
+pub fn publish_track(handle: &SharedSmtc, track: &Track, duration: Duration) {
+    if let Some(smtc) = handle.lock().unwrap().as_mut() {
+        // На Linux локальный temp-файл не нужен: MPRIS принимает HTTPS `mpris:artUrl`.
+        smtc.set_track(track, duration, None);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn publish_track(_handle: &SharedSmtc, _track: &Track, _duration: Duration) {}
+
+#[cfg(target_os = "linux")]
+pub fn publish_playback(handle: &SharedSmtc, is_playing: bool, position: Duration) {
+    if let Some(smtc) = handle.lock().unwrap().as_mut() {
+        smtc.set_playback(is_playing, position);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn publish_playback(_handle: &SharedSmtc, _is_playing: bool, _position: Duration) {}
+
+#[cfg(target_os = "linux")]
+pub fn publish_position(handle: &SharedSmtc, is_playing: bool, position: Duration) {
+    if let Some(smtc) = handle.lock().unwrap().as_mut() {
+        smtc.update_position_throttled(is_playing, position);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn publish_position(_handle: &SharedSmtc, _is_playing: bool, _position: Duration) {}
 
 /// Проверяет, доступен ли сокет session bus.
 ///
@@ -66,6 +112,13 @@ pub fn session_bus_reachable() -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn session_bus_reachable() -> bool {
     false
+}
+
+const POSITION_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Решает, пора ли публиковать позицию (чистая функция для тестов).
+fn position_update_due(last: Instant, now: Instant) -> bool {
+    now.duration_since(last) >= POSITION_UPDATE_INTERVAL
 }
 
 /// Сервис интеграции с Windows SMTC (System Media Transport Controls).
@@ -124,18 +177,19 @@ impl SmtcService {
                     }
                     MediaControlEvent::Seek(dir) => {
                         // Относительная перемотка по аппаратным кнопкам быстрой перемотки (±10 сек)
-                        match dir {
-                            SeekDirection::Forward => {
-                                // Обрабатывается в UI или сервисе
-                            }
-                            SeekDirection::Backward => {}
-                        }
+                        let _ = tx.send(PlayerCommand::SeekBy {
+                            forward: matches!(dir, SeekDirection::Forward),
+                            amount: Duration::from_secs(10),
+                        });
                     }
                     MediaControlEvent::SeekBy(dir, amount) => {
-                        let _ = (dir, amount);
+                        let _ = tx.send(PlayerCommand::SeekBy {
+                            forward: matches!(dir, SeekDirection::Forward),
+                            amount,
+                        });
                     }
                     MediaControlEvent::Raise => {
-                        // Запрос фокуса окна приложения
+                        let _ = tx.send(PlayerCommand::RaiseWindow);
                     }
                     MediaControlEvent::SetVolume(vol) => {
                         let clamped = (vol as f32).clamp(0.0, 1.0);
@@ -186,8 +240,10 @@ impl SmtcService {
         self.apply_metadata();
         self.set_playback(true, Duration::ZERO);
 
-        // Фоновая предзагрузка локального файла обложки в %TEMP% для 100% надежного отображения в SMTC
-        if let Some(url) = remote_cover_url {
+        // Фоновая предзагрузка локального файла обложки в %TEMP% для 100% надежного
+        // отображения в SMTC (Windows). На Linux MPRIS использует HTTPS-URL напрямую,
+        // поэтому при `None` ничего не скачиваем.
+        if let (Some(url), Some(tx)) = (remote_cover_url, cover_update_tx) {
             let gen_arc = self.track_generation.clone();
             let tid = track_id;
             tokio::spawn(async move {
@@ -195,11 +251,10 @@ impl SmtcService {
                     if let Ok(bytes) = resp.bytes().await {
                         // Проверяем, что трек не переключился во время скачивания
                         if gen_arc.load(Ordering::SeqCst) == generation {
-                            let temp_path = std::env::temp_dir().join(format!("yamusic_smtc_{tid}.jpg"));
+                            let temp_path =
+                                std::env::temp_dir().join(format!("yamusic_smtc_{tid}.jpg"));
                             if std::fs::write(&temp_path, &bytes).is_ok() {
-                                if let Some(tx) = cover_update_tx {
-                                    let _ = tx.send((tid, temp_path));
-                                }
+                                let _ = tx.send((tid, temp_path));
                             }
                         }
                     }
@@ -260,10 +315,11 @@ impl SmtcService {
     }
 
     /// Обновляет текущую позицию с троттлингом (не чаще 1 раза в секунду),
-    /// чтобы не перегружать системный WinRT COM-мост частыми вызовами
+    /// чтобы не перегружать системный WinRT COM-мост / MPRIS частыми вызовами
     pub fn update_position_throttled(&mut self, is_playing: bool, position: Duration) {
-        if self.last_position_update.elapsed() >= Duration::from_secs(1) {
-            self.last_position_update = Instant::now();
+        let now = Instant::now();
+        if position_update_due(self.last_position_update, now) {
+            self.last_position_update = now;
             self.set_playback(is_playing, position);
         }
     }
@@ -281,5 +337,18 @@ impl SmtcService {
         {
             let _ = volume;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_position_update_due_interval() {
+        let now = Instant::now();
+        assert!(!position_update_due(now, now));
+        assert!(!position_update_due(now - Duration::from_millis(999), now));
+        assert!(position_update_due(now - Duration::from_secs(1), now));
     }
 }

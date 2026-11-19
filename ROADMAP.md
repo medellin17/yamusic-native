@@ -1,6 +1,6 @@
 # ROADMAP — следующий этап YaMusic Native
 
-Состояние на 2026-11-19: карточки 1–24 закрыты, `cargo test --workspace` — 48/48, Linux-сборка рабочая.
+Состояние на 2026-11-20: карточки 1–24 и P0-1 (MPRIS в фоне) закрыты; вход в приложении — 2026-11-19; `cargo test --workspace` — 51/51, Linux-сборка рабочая.
 
 Документ фиксирует следующий этап: сначала закрыть фоновые сценарии, затем — паритет с официальным клиентом. Формат — не финальные карточки, а приоритизированный список; выбранный пункт разворачивается в карточки с критериями и тестами.
 
@@ -8,23 +8,16 @@
 
 ## P0. Баги, которые важнее новых фич
 
-### 1. MPRIS в фоне: метаданные, статус, позиция и seek
+### 1. MPRIS в фоне: метаданные, статус, позиция и seek ✅
 
-**Статус:** `ПОДТВЕРЖДЕНО` — публикация привязана к UI; `ГИПОТЕЗА` — фактическое замирание в скрытом окне (нужно проверить).
+**Статус:** сделано 2026-11-20. До фикса при окне на `special:scratchpad` позиция замирала, а `PlayPause` не менял статус.
 
-**Проблема:**
-- Карточка 24 вынесла в `PlayerService` только громкость.
-- `set_track`, `set_playback` и `update_position_throttled` всё ещё вызываются из `desktop/src/ui/mod.rs` при обработке `TrackStarted`, `PlaybackStateChanged`, `PositionUpdated`.
-- По инварианту проекта `update()` не вызывается, когда окно скрыто. Значит в трее MPRIS может показывать старый трек/время и не обновлять Play/Pause. Это тот же класс бага, который карточка 24 решила для громкости.
-- `MediaControlEvent::Seek` и `SeekBy` в `desktop/src/core/smtc/mod.rs` — пустые ветки. Медиаклавиши ⏪/⏩ и часть MPRIS-клиентов не перематывают.
+**Сделано:**
+- Единственный писатель MPRIS на Linux — `PlayerService`: `publish_track/playback/position` при старте трека, restore, Play/Pause/Resume/End, конце очереди и `PositionUpdated` (троттлинг 1 с); громкость — как раньше.
+- `RefreshMpris` после поздней инициализации контроллера; обложка — HTTPS `artUrl` (temp-файл только Windows).
+- UI на Linux больше не пишет в MPRIS; Windows-путь сохранён. `Seek` ±10 с / `SeekBy` ±amount с клампом; `Raise` через `WakeUi`.
 
-**Что сделать:**
-- Перенести публикацию metadata/status/position в `PlayerService` (он уже владеет `SharedSmtc`): обрабатывать `TrackStarted`, `PlaybackStateChanged`, `PositionUpdated` там же, где публикуется громкость.
-- Обложку для MPRIS готовить в сервисе или передавать путь; UI оставить только GPU-текстуру.
-- Добавить `PlayerCommand::SeekBy(Duration)` и обработку `MediaControlEvent::Seek`/`SeekBy`; `Raise` — показывать окно.
-- Проверить, что UI не остаётся вторым писателем MPRIS.
-
-**Готово, когда:** при скрытом окне `playerctl metadata`, `playerctl status`, `playerctl position` и Play/Pause остаются актуальными; ⏪/⏩ перематывают.
+**Проверено:** `cargo test --workspace` — 51/51; live-smoke при скрытом окне — `position` 14.07 → 19.06 за 5 с, Play/Pause, absolute/relative seek, metadata и обложка. `Raise`-колбэк срабатывает, но окно на scratchpad не фокусируется — best effort, P0-2.
 
 **Оценка:** 1–2 дня.
 
@@ -218,7 +211,7 @@
 
 ## Порядок работ
 
-1. MPRIS-фон полностью + seek.
+1. ✅ MPRIS-фон полностью + seek (2026-11-20; live-smoke пройден).
 2. Linux-трей, автозапуск, уведомления, single-instance.
 3. Офлайн-режим — флагман v0.2.
 4. Волна 2.0.

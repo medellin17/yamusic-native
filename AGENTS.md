@@ -32,7 +32,7 @@
 - Никаких утечек токена: токен аккаунта используется исключительно локально и никогда не выводится в лог или UI без маскирования (`y0__w...gmpP`).
 - Вход в приложении: токен валидируется через `/account/status` до сохранения; после выхода ставится маркер `logged_out`, блокирующий авто-импорт из LevelDB. Фоновые auth-задачи сверяют `auth_epoch`, чтобы поздний ответ старого аккаунта не перезаписал новый.
 - Кроссплатформенность: пути к конфигам через `get_app_dir()` (XDG на Linux, APPDATA на Windows); Windows-онли API изолируются через `#[cfg(windows)]`.
-- Громкость в MPRIS публикует только `PlayerService` (`publish_volume`), никогда UI: `update()` не вызывается, когда окно скрыто, и привязанная к кадрам публикация замирает в фоне. Не добавляйте второй писатель (например, из `AudioEvent::VolumeChanged`) — воркер эхом отвечает на каждый `SetVolume`, и устаревшее эхо откатит значение.
+- Свойства MPRIS на Linux (`Volume`, `Metadata`, `PlaybackStatus`, `Position`) публикует только `PlayerService` (`publish_*`), никогда UI: `update()` не идёт при скрытом окне, а эхо `AudioEvent::VolumeChanged` откатывает громкость. Windows-медиаконтроллер COM `!Send` остаётся в UI.
 - Windows-медиаконтроллер COM `!Send`: он живёт только в UI (поле `Option<SmtcService>`), на Linux — общий хэндл `SharedSmtc = Arc<Mutex<Option<SmtcService>>>`. Объём-API `souvlaki` есть только на Linux, поэтому вызовы под `#[cfg(target_os = "linux")]`.
 
 ## Документация проекта: см. [INDEX.md](INDEX.md)

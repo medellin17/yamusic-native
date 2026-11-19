@@ -32,6 +32,10 @@ pub enum PlayerCommand {
     SetVolume(f32),
     /// Перемотать текущий трек на указанную позицию
     Seek(Duration),
+    /// Относительная перемотка: аппаратные ⏪/⏩ и MPRIS `Seek`
+    SeekBy { forward: bool, amount: Duration },
+    /// Развернуть и сфокусировать окно (MPRIS `Raise`)
+    RaiseWindow,
     /// Установить OAuth-токен Яндекс Музыки (валидируется через /account/status)
     SetAuthToken(String),
     /// Сбросить текущую сессию без удаления сохранённого токена (для повторного входа)
@@ -132,6 +136,10 @@ pub enum PlayerCommand {
     StartLastFmAuth,
     /// Проверить результат авторизации Last.fm вручную по токену
     VerifyLastFmToken(String),
+    /// Внутренняя команда: переопубликовать текущее состояние в MPRIS после
+    /// поздней инициализации контроллера.
+    #[doc(hidden)]
+    RefreshMpris,
     /// Внутренняя команда: следующий трек успешно предзагружен в память
     #[doc(hidden)]
     InternalPreloaded {
@@ -322,6 +330,24 @@ fn should_save_volume(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t) >= VOLUME_SAVE_INTERVAL)
 }
 
+/// Ограничивает абсолютную позицию длительностью трека (чистая функция для тестов).
+fn clamp_position(position: Duration, duration: Duration) -> Duration {
+    if duration.is_zero() {
+        position
+    } else {
+        position.min(duration)
+    }
+}
+
+/// Вычисляет цель относительной перемотки с клампом в `[0, duration]`.
+fn seek_target(position: Duration, duration: Duration, delta_secs: f64) -> Duration {
+    if duration.is_zero() {
+        return Duration::ZERO;
+    }
+    let target = position.as_secs_f64() + delta_secs;
+    Duration::from_secs_f64(target.clamp(0.0, duration.as_secs_f64()))
+}
+
 /// Нормализует вставленный пользователем OAuth-токен: убирает пробелы и пустые строки.
 fn normalize_auth_token(raw: &str) -> Option<String> {
     let token = raw.trim();
@@ -366,7 +392,10 @@ pub struct PlayerService {
     last_config_save_time: Option<Instant>,
     pending_seek_on_start: Option<Duration>,
     current_playback_id: u64,
+    current_duration: Duration,
+    current_position: Duration,
     smtc: crate::core::smtc::SharedSmtc,
+    wake_ui: crate::core::smtc::WakeUi,
     last_volume_save: Option<Instant>,
     pending_volume_save: bool,
     /// Поколение авторизации: старые фоновые задачи не должны применять результаты
@@ -398,6 +427,7 @@ impl PlayerService {
         audio_event_rx: UnboundedReceiver<AudioEvent>,
         initial_volume: f32,
         smtc: crate::core::smtc::SharedSmtc,
+        wake_ui: crate::core::smtc::WakeUi,
     ) -> (UnboundedSender<PlayerCommand>, UnboundedReceiver<PlayerEvent>) {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
@@ -446,7 +476,10 @@ impl PlayerService {
             last_config_save_time: None,
             pending_seek_on_start: None,
             current_playback_id: 0,
+            current_duration: Duration::ZERO,
+            current_position: Duration::ZERO,
             smtc,
+            wake_ui,
             last_volume_save: None,
             pending_volume_save: false,
             auth_epoch: auth_epoch.clone(),
@@ -567,6 +600,9 @@ impl PlayerService {
                         Ok(mut smtc) => {
                             smtc.set_volume(vol);
                             *shared.lock().unwrap() = Some(smtc);
+                            // Контроллер поднялся позже первого трека: досылаем состояние,
+                            // иначе MPRIS останется с пустыми метаданными до следующего события.
+                            let _ = tx.send(PlayerCommand::RefreshMpris);
                             println!("[OK] Linux MPRIS (D-Bus) медиаконтроллер подключен.");
                             return;
                         }
@@ -631,6 +667,11 @@ impl PlayerService {
         } else {
             self.pending_volume_save = true;
         }
+    }
+
+    /// Публикует текущий статус и позицию в MPRIS (на Linux; на других ОС — no-op).
+    fn publish_smtc_playback(&self) {
+        crate::core::smtc::publish_playback(&self.smtc, self.is_playing, self.current_position);
     }
 
     async fn handle_command(&mut self, cmd: PlayerCommand) {
@@ -752,7 +793,34 @@ impl PlayerService {
                 self.save_volume_throttled();
             }
             PlayerCommand::Seek(pos) => {
-                let _ = self.audio_cmd_tx.send(AudioCommand::Seek(pos));
+                if self.current_track.is_some() {
+                    let target = clamp_position(pos, self.current_duration);
+                    self.current_position = target;
+                    self.publish_smtc_playback();
+                    let _ = self.audio_cmd_tx.send(AudioCommand::Seek(target));
+                } else {
+                    let _ = self.audio_cmd_tx.send(AudioCommand::Seek(pos));
+                }
+            }
+            PlayerCommand::SeekBy { forward, amount } => {
+                if self.current_track.is_none() {
+                    return;
+                }
+                let delta = amount.as_secs_f64() * if forward { 1.0 } else { -1.0 };
+                let target = seek_target(self.current_position, self.current_duration, delta);
+                self.current_position = target;
+                let _ = self.audio_cmd_tx.send(AudioCommand::Seek(target));
+                self.publish_smtc_playback();
+            }
+            PlayerCommand::RaiseWindow => {
+                crate::core::smtc::wake_ui(&self.wake_ui);
+            }
+            PlayerCommand::RefreshMpris => {
+                crate::core::smtc::publish_volume(&self.smtc, self.volume);
+                if let Some(track) = self.current_track.clone() {
+                    crate::core::smtc::publish_track(&self.smtc, &track, self.current_duration);
+                    self.publish_smtc_playback();
+                }
             }
             PlayerCommand::InvalidateAuth => {
                 self.auth_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1558,6 +1626,8 @@ impl PlayerService {
                 self.current_track = Some(track.clone());
                 self.last_track_id = Some(track.id_string());
                 self.played_seconds = position.as_secs_f64();
+                self.current_duration = dur;
+                self.current_position = position;
                 self.pending_seek_on_start = if position.as_secs_f64() > 2.0 {
                     Some(position)
                 } else {
@@ -1579,12 +1649,14 @@ impl PlayerService {
                     }
                 }
 
+                crate::core::smtc::publish_track(&self.smtc, &track, dur);
                 let _ = self.event_tx.send(PlayerEvent::TrackStarted {
                     track,
                     duration: dur,
                 });
                 let _ = self.event_tx.send(PlayerEvent::PositionUpdated(position));
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged { is_playing: false });
+                self.publish_smtc_playback();
 
                 // Если при старте очередь пуста и мы в режиме Волны — в фоне запрашиваем пачку треков Волны
                 if self.queue.is_empty() && self.playback_mode == PlaybackMode::Wave {
@@ -2077,6 +2149,8 @@ impl PlayerService {
                 self.broadcast_queue_state();
             } else {
                 self.is_playing = false;
+                self.current_position = self.current_duration;
+                self.publish_smtc_playback();
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
                 });
@@ -2138,12 +2212,15 @@ impl PlayerService {
         } else {
             Duration::from_secs(180)
         };
+        self.current_duration = dur;
+        self.current_position = Duration::ZERO;
 
         // 1. Мгновенно обновляем UI (0 мс отклик при клике)
         let _ = self.event_tx.send(PlayerEvent::TrackStarted {
             track: track.clone(),
             duration: dur,
         });
+        crate::core::smtc::publish_track(&self.smtc, &track, dur);
 
         // 2. МГНОВЕННЫЙ СТАРТ ИЗ КЭША: если трек уже в RAM-кэше (предзагружен или из истории) — 0 мс!
         if let Some(bytes) = self.get_cached_track_bytes(&track_id) {
@@ -2394,6 +2471,7 @@ impl PlayerService {
         match event {
             AudioEvent::PlaybackStarted { .. } => {
                 self.is_playing = true;
+                self.publish_smtc_playback();
                 if let Some(tr) = self.scrobble_tracker.as_mut() {
                     tr.last_resume_instant = Some(Instant::now());
                 }
@@ -2407,6 +2485,7 @@ impl PlayerService {
             }
             AudioEvent::PlaybackPaused => {
                 self.is_playing = false;
+                self.publish_smtc_playback();
                 if let Some(tr) = self.scrobble_tracker.as_mut() {
                     if let Some(last) = tr.last_resume_instant.take() {
                         tr.accumulated_duration += last.elapsed();
@@ -2419,6 +2498,7 @@ impl PlayerService {
             }
             AudioEvent::PlaybackResumed => {
                 self.is_playing = true;
+                self.publish_smtc_playback();
                 if let Some(tr) = self.scrobble_tracker.as_mut() {
                     tr.last_resume_instant = Some(Instant::now());
                 }
@@ -2435,10 +2515,11 @@ impl PlayerService {
                 }
 
                 self.is_playing = false;
+                self.current_position = self.current_duration;
+                self.publish_smtc_playback();
                 let _ = self.event_tx.send(PlayerEvent::PlaybackStateChanged {
                     is_playing: false,
                 });
-
                 // Гарантированная финальная проверка скробблинга при естественном окончании трека
                 self.update_scrobble_tracker_tick();
 
@@ -2472,8 +2553,10 @@ impl PlayerService {
             }
             AudioEvent::PositionUpdated(pos) => {
                 self.played_seconds = pos.as_secs_f64();
+                self.current_position = pos;
                 self.update_scrobble_tracker_tick();
                 let _ = self.event_tx.send(PlayerEvent::PositionUpdated(pos));
+                crate::core::smtc::publish_position(&self.smtc, self.is_playing, pos);
 
                 let should_save = match self.last_config_save_time {
                     Some(last) => last.elapsed() >= Duration::from_secs(5),
@@ -2546,7 +2629,7 @@ mod tests {
     async fn test_queue_enqueue_and_remove() {
         let (audio_tx, _) = std::sync::mpsc::channel();
         let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5, Default::default());
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5, Default::default(), Default::default());
 
         let t1 = make_test_track(1, "Трек 1");
         let t2 = make_test_track(2, "Трек 2");
@@ -2615,6 +2698,34 @@ mod tests {
     }
 
     #[test]
+    fn test_seek_target_clamps_to_track_bounds() {
+        let duration = Duration::from_secs(100);
+        assert_eq!(
+            seek_target(Duration::from_secs(10), duration, 10.0),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            seek_target(Duration::from_secs(5), duration, -10.0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            seek_target(Duration::from_secs(95), duration, 10.0),
+            duration
+        );
+        assert_eq!(
+            seek_target(Duration::from_secs(10), Duration::ZERO, 10.0),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn test_clamp_position_keeps_position_without_duration() {
+        let pos = Duration::from_secs(42);
+        assert_eq!(clamp_position(pos, Duration::ZERO), pos);
+        assert_eq!(clamp_position(pos, Duration::from_secs(30)), Duration::from_secs(30));
+    }
+
+    #[test]
     fn test_repeat_mode_cycling() {
         let mode = RepeatMode::Off;
         assert_eq!(mode.next(), RepeatMode::All);
@@ -2649,7 +2760,7 @@ mod tests {
     async fn test_playlist_bidirectional_navigation() {
         let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
         let (_event_tx, audio_event_rx) = unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5, Default::default());
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5, Default::default(), Default::default());
 
         let tracks = vec![
             make_test_track(0, "Track 0"),

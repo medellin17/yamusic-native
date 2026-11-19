@@ -79,12 +79,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Запуск PlayerService в Tokio рантайме
     let smtc: core::smtc::SharedSmtc = Default::default();
+    let wake_ui: core::smtc::WakeUi = Default::default();
     let (player_cmd_tx, player_event_rx) = PlayerService::spawn(
         api_client,
         audio_cmd_tx,
         audio_event_rx,
         initial_volume,
         smtc.clone(),
+        wake_ui.clone(),
     );
 
     // Восстанавливаем последний прослушанный трек и контекст очереди из конфигурации (на паузе)
@@ -132,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         start_in_tray,
         initial_authenticated,
         smtc,
+        wake_ui,
     )?;
     Ok(())
 }

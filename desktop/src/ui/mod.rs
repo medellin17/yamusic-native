@@ -33,6 +33,7 @@ pub fn run_desktop_app(
     start_in_tray: bool,
     initial_authenticated: bool,
     smtc: crate::core::smtc::SharedSmtc,
+    wake_ui: crate::core::smtc::WakeUi,
 ) -> eframe::Result {
     let icon_bytes = include_bytes!("../../../hud/assets/icon_48x48.png");
     let icon_data = if let Ok(img) = image::load_from_memory(icon_bytes) {
@@ -71,7 +72,15 @@ pub fn run_desktop_app(
     eframe::run_native(
         "YaMusic Desktop",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            {
+                let ctx = cc.egui_ctx.clone();
+                *wake_ui.lock().unwrap() = Some(Box::new(move || {
+                    // MPRIS `Raise`: показать и сфокусировать окно, даже если оно свёрнуто.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }));
+            }
             Ok(Box::new(DesktopApp::new(
                 player_cmd_tx,
                 player_event_rx,
@@ -264,13 +273,11 @@ pub struct DesktopApp {
     content_scroll_id: Option<egui::Id>,
     queue_scroll_id: Option<egui::Id>,
 
-    #[cfg(target_os = "linux")]
-    smtc: crate::core::smtc::SharedSmtc,
     #[cfg(not(target_os = "linux"))]
     smtc: Option<crate::core::smtc::SmtcService>,
-    #[cfg(target_os = "linux")]
-    smtc_initialized: bool,
+    #[cfg(target_os = "windows")]
     smtc_cover_tx: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
+    #[cfg(target_os = "windows")]
     smtc_cover_rx: std::sync::mpsc::Receiver<(String, std::path::PathBuf)>,
     #[cfg(target_os = "windows")]
     tray: Option<crate::core::tray::TrayService>,
@@ -535,6 +542,9 @@ impl DesktopApp {
         let _ = player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
         let _ = player_cmd_tx.send(PlayerCommand::GetQueueState);
 
+        #[cfg(target_os = "linux")]
+        let _ = smtc;
+        #[cfg(target_os = "windows")]
         let (smtc_cover_tx, smtc_cover_rx) = std::sync::mpsc::channel();
 
         let app_config = crate::core::config::load_config();
@@ -638,20 +648,14 @@ impl DesktopApp {
             content_scroll_id: None,
             queue_scroll_id: None,
 
+            #[cfg(not(target_os = "linux"))]
             smtc: {
-                #[cfg(target_os = "linux")]
-                {
-                    smtc
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = smtc;
-                    None
-                }
+                let _ = smtc;
+                None
             },
-            #[cfg(target_os = "linux")]
-            smtc_initialized: false,
+            #[cfg(target_os = "windows")]
             smtc_cover_tx,
+            #[cfg(target_os = "windows")]
             smtc_cover_rx,
             #[cfg(target_os = "windows")]
             tray: None,
@@ -667,13 +671,8 @@ impl DesktopApp {
     }
 
     /// Доступ к медиаконтроллеру без платформенных `cfg` в местах вызова.
-    /// На Linux контроллер общий с `PlayerService` и живёт под мьютексом.
-    #[cfg(target_os = "linux")]
-    fn with_smtc<R>(&self, f: impl FnOnce(&mut crate::core::smtc::SmtcService) -> R) -> Option<R> {
-        self.smtc.lock().unwrap().as_mut().map(f)
-    }
-
-    #[cfg(not(target_os = "linux"))]
+    /// На Linux контроллер принадлежит `PlayerService`; UI в MPRIS не пишет.
+    #[cfg(target_os = "windows")]
     fn with_smtc<R>(&mut self, f: impl FnOnce(&mut crate::core::smtc::SmtcService) -> R) -> Option<R> {
         self.smtc.as_mut().map(f)
     }
@@ -1936,6 +1935,8 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
         let menu_open_at_start = ctx.is_context_menu_open();
         if menu_open_at_start {
             self.suppress_row_frames = 5;
@@ -1990,23 +1991,8 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Инициализация Linux MPRIS (D-Bus) выполняется в PlayerService; здесь только
-        // досылаем метаданные, когда контроллер появился (у сервиса может не быть кадра UI)
-        #[cfg(target_os = "linux")]
-        if !self.smtc_initialized {
-            let cover_tx = self.smtc_cover_tx.clone();
-            let track = self.current_track.clone();
-            let duration = self.duration;
-            let is_playing = self.is_playing;
-            let position = self.position;
-            if let Some(smtc) = self.smtc.lock().unwrap().as_mut() {
-                if let Some(track) = &track {
-                    smtc.set_track(track, duration, Some(cover_tx));
-                }
-                smtc.set_playback(is_playing, position);
-                self.smtc_initialized = true;
-            }
-        }
+        // Инициализацию Linux MPRIS и публикацию метаданных/статуса/позиции выполняет
+        // PlayerService: он работает и без кадров UI.
 
         // Обработка нажатия на крестик [X]:
         // Если музыка играет — сворачиваем в системный трей, продолжая играть.
@@ -2023,7 +2009,8 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Прием локально предзагруженных файлов обложек для SMTC / MPRIS
+        // Прием локально предзагруженных файлов обложек для Windows SMTC / MPRIS
+        #[cfg(target_os = "windows")]
         while let Ok((track_id, path)) = self.smtc_cover_rx.try_recv() {
             self.with_smtc(|smtc| smtc.apply_local_cover(&track_id, &path));
         }
@@ -2065,8 +2052,11 @@ impl eframe::App for DesktopApp {
                     self.position = Duration::ZERO;
                     self.is_seeking = false;
 
-                    let cover_tx = self.smtc_cover_tx.clone();
-                    self.with_smtc(|smtc| smtc.set_track(&track, duration, Some(cover_tx)));
+                    #[cfg(target_os = "windows")]
+                    {
+                        let cover_tx = self.smtc_cover_tx.clone();
+                        self.with_smtc(|smtc| smtc.set_track(&track, duration, Some(cover_tx)));
+                    }
 
                     #[cfg(target_os = "windows")]
                     if let Some(tray) = &self.tray {
@@ -2108,8 +2098,11 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::PlaybackStateChanged { is_playing } => {
                     self.is_playing = is_playing;
 
-                    let position = self.position;
-                    self.with_smtc(|smtc| smtc.set_playback(is_playing, position));
+                    #[cfg(target_os = "windows")]
+                    {
+                        let position = self.position;
+                        self.with_smtc(|smtc| smtc.set_playback(is_playing, position));
+                    }
                 }
                 PlayerEvent::ModeChanged(mode) => {
                     self.playback_mode = mode;
@@ -2122,8 +2115,11 @@ impl eframe::App for DesktopApp {
                         self.position = pos;
                     }
 
-                    let is_playing = self.is_playing;
-                    self.with_smtc(|smtc| smtc.update_position_throttled(is_playing, pos));
+                    #[cfg(target_os = "windows")]
+                    {
+                        let is_playing = self.is_playing;
+                        self.with_smtc(|smtc| smtc.update_position_throttled(is_playing, pos));
+                    }
                 }
                 PlayerEvent::VolumeChanged(v) => {
                     // Публикацию в MPRIS выполняет PlayerService (он работает и в фоне)
