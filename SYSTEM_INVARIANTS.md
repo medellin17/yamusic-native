@@ -228,15 +228,27 @@
   - Windows выводит нативный тост с названием трека и именем исполнителя в правом нижнем углу экрана.
   - По клику на уведомление (`NIN_BALLOONUSERCLICK (0x0405)`) плеер аппаратно разворачивается и получает фокус ввода.
 
-## 19. Автозапуск приложения с Windows и запуск в трей (`--tray`)
+## 19. Автозапуск, трей и фоновые уведомления (Windows / Linux)
 - **Управление реестром Windows (`HKCU\...\Run`):**
   - Модуль `desktop/src/core/autostart.rs` взаимодействует с реестром через Win32 `advapi32.dll` (`RegOpenKeyExW`, `RegQueryValueExW`, `RegSetValueExW`, `RegDeleteValueW`).
   - Запись создается в ветке `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` под именем `YaMusicDesktop`.
   - Путь экранируется в кавычки с параметром `--tray`: `"C:\path\to\yamusic-desktop.exe" --tray`, что полностью исключает риски unquoted paths.
   - Функция `is_autostart_enabled()` проверяет реальное наличие ключа в реестре при каждом открытии меню или настроек.
 - **Поддержка аргументов командной строки:**
-  - При запуске с ключом `--tray` или `--minimized` окно создается скрытым (`with_visible(false)`), фоновые службы (audio, SMTC, tray, hotkeys) инициализируются незаметно для пользователя. Исключения: нет сохранённого токена (нужен onboarding) и Linux (трея ещё нет — скрытый старт оставил бы процесс без окна).
-  - Управление автозапуском доступно как из контекстного меню системного трея (с динамическим флажком `MF_CHECKED`), так и в разделе интерфейса `Tab::Settings`.
+  - При запуске с ключом `--tray` или `--minimized` окно создается скрытым (`with_visible(false)`), фоновые службы (audio, SMTC, tray, hotkeys) инициализируются незаметно для пользователя. Исключение — нет сохранённого токена (нужен onboarding).
+  - **Linux:** `--tray` работает только при `can_hide() && tray_ready`; окно уезжает в `special:yamusic` после первого маппинга (ретрай до 6 с). `Visible(false)` на Wayland — no-op, поэтому скрытие делает композитор.
+  - Управление автозапуском на Windows доступно из контекстного меню трея (флажок `MF_CHECKED`) и в `Tab::Settings`; на Linux — только в `Tab::Settings`.
+- **Linux (XDG):**
+  - `~/.config/autostart/yamusic-desktop.desktop`; `uwsm` импортирует запись в systemd user units и учитывает `Hidden=true` / `X-GNOME-Autostart-enabled=false`.
+  - `Exec` — абсолютный `current_exe()` в кавычках, `%` → `%%`, `"`/`` ` ``/`$`/`\` экранируются; `--tray` пишется только при `can_hide()`. Готовность трея проверяет сам `--tray` при входе и при её отсутствии оставляет окно видимым.
+  - Запись атомарная (tmp + rename), ошибка показывается в настройках, а не глотается.
+
+- **Linux: трей, второй запуск и уведомления:**
+  - SNI-трей (`ksni 0.3.7`, zbus 5) живёт в `PlayerService` (`SharedTray`); готовность — отдельный `tray_ready` (probe watcher'а + `watcher_online/offline`), а не результат `spawn()`.
+  - Single-instance: `flock` в `$XDG_RUNTIME_DIR/yamusic-desktop` + unix-сокет; второй экземпляр шлёт `show` и выходит, первичный поднимает окно через `RaiseWindow`.
+  - Окно на Wayland двигает композитор: `core/window_control.rs`, Hyprland IPC, селектор `address:` своего окна (класс неоднозначен при двух экземплярах). «Карман» — `special:yamusic`, возврат — на прежний workspace.
+  - Уведомления: `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `AppConfig.notifications_mode` (`off` / `when_focused_out` / `always`), дедуп по треку, отправка в отдельной задаче с таймаутом 500 мс.
+  - Выход из трея: `save_volume` + `libc::_exit(0)`; `std::process::exit` в этом процессе зависает на очистке stdio.
 
 ## 20. Изоляция геометрии нижней панели плеера (`player_bar`)
 - **Геометрическая изоляция 3 зон:**
@@ -371,7 +383,7 @@
   - На не-Linux платформах `SharedSmtc` — пустая заглушка (`Copy`), а `publish_volume`/`publish_track`/`publish_playback`/`publish_position` — no-op: у Windows-бэкенда `souvlaki` нет объёма-API, а контроллер принадлежит UI.
   - **Двустороннее управление громкостью без конфликта писателей.** `MediaControlEvent::SetVolume(vol)` транслирует уровень в `PlayerService`. Публикация в MPRIS (`publish_volume`) выполняется **только** из командного пути (`SetVolume`/`AdjustVolume`). Публиковать из `AudioEvent::VolumeChanged` нельзя: аудио-воркер эхом отвечает на каждый `AudioCommand::SetVolume`, и устаревшее эхо вернуло бы в свойство откатившееся значение.
   - **Единственный писатель метаданных/статуса/позиции на Linux** — `PlayerService`: публикация вызывается при старте трека, восстановлении состояния, `PlaybackStarted/Paused/Resumed/Ended`, конце очереди, `PositionUpdated` (троттлинг 1 с) и `RefreshMpris`. UI на Linux не вызывает `set_track`/`set_playback`/`update_position_throttled`; на Windows эти вызовы остаются под `#[cfg(target_os = "windows")]`.
-  - **Обложка MPRIS** на Linux — удалённый HTTPS `mpris:artUrl` из `Track::cover_url(400)`; локальный temp-файл скачивается только для Windows SMTC. **Seek:** `MediaControlEvent::Seek` = ±10 с, `SeekBy` = ±amount, цель клампится в `[0, duration]`. **Raise** показывает и фокусирует окно через потокобезопасный `WakeUi` (best effort для окна, скрытого `Visible(false)`; надёжный возврат — задача Linux-трея).
+  - **Обложка MPRIS** на Linux — удалённый HTTPS `mpris:artUrl` из `Track::cover_url(400)`; локальный temp-файл скачивается только для Windows SMTC. **Seek:** `MediaControlEvent::Seek` = ±10 с, `SeekBy` = ±amount, цель клампится в `[0, duration]`. **Raise** на Linux идёт через `window_control::request_show` → Hyprland IPC `hl.dsp.focus({ window = "address:…" })` (селектор своего окна по PID); на X11 — `Visible(true)+Focus`. `Visible/Focus` на Wayland — no-op (winit 0.30), без композиторного пути «показать» невозможно.
 - **Графический стек Wayland / X11 (`eframe/glow`):**
   - На Linux окно регистрируется с явным `app_id: "yamusic"`, совпадающим с именем системного ярлыка `yamusic.desktop`.
   - В цикле событий `update()` при нахождении в фоне или на паузе форсируется таймер `ctx.request_repaint_after(1s)`. Это предотвращает ложные срабатывания ANR-детекторов Wayland композиторов (включая Hyprland `xdg_wm_base.ping/pong`), когда окно скрыто в scratchpad (`Super + Alt + S`) или на неактивном рабочем столе.

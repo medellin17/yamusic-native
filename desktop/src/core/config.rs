@@ -35,6 +35,12 @@ pub struct AppConfig {
     /// Показывать ли индикатор Last.fm в нижней панели плеера
     #[serde(default = "default_true")]
     pub lastfm_show_bar_icon: bool,
+    /// Когда показывать уведомление о смене трека
+    #[serde(
+        default,
+        deserialize_with = "crate::core::notifications::deserialize_mode"
+    )]
+    pub notifications_mode: crate::core::notifications::NotificationsMode,
 }
 
 fn default_true() -> bool {
@@ -54,6 +60,7 @@ impl Default for AppConfig {
             lastfm_api_key: None,
             lastfm_api_secret: None,
             lastfm_show_bar_icon: true,
+            notifications_mode: crate::core::notifications::NotificationsMode::default(),
         }
     }
 }
@@ -488,6 +495,29 @@ mod tests {
         assert!(!loaded.lastfm_enabled);
         assert!(loaded.lastfm_session_key.is_none());
         assert!(loaded.lastfm_show_bar_icon);
+    }
+
+    #[test]
+    fn test_notifications_mode_tolerant() {
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"volume":0.5,"notifications_mode":"мусор"}"#).unwrap();
+        assert_eq!(
+            cfg.notifications_mode,
+            crate::core::notifications::NotificationsMode::WhenFocusedOut
+        );
+
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"volume":0.5,"notifications_mode":"off"}"#).unwrap();
+        assert_eq!(
+            cfg.notifications_mode,
+            crate::core::notifications::NotificationsMode::Off
+        );
+
+        let cfg: AppConfig = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert_eq!(
+            cfg.notifications_mode,
+            crate::core::notifications::NotificationsMode::WhenFocusedOut
+        );
     }
 
     #[test]

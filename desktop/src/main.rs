@@ -59,6 +59,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_wave_smoke().await;
         return Ok(());
     }
+    if args.len() > 1 && args[1] == "--diagnose" {
+        #[cfg(target_os = "windows")]
+        attach_console();
+        println!("platform: {}", std::env::consts::OS);
+        #[cfg(target_os = "linux")]
+        {
+            println!("window backend: {:?}", core::window_control::detect());
+            println!("can hide window: {}", core::window_control::can_hide());
+            // В CLI трей не создаётся (process-local READY), поэтому не врём.
+            println!("tray ready: n/a (создаётся в GUI)");
+        }
+        println!("autostart: {}", core::autostart::is_autostart_enabled());
+        return Ok(());
+    }
+    if args.len() > 2 && args[1] == "--set-autostart" {
+        #[cfg(target_os = "windows")]
+        attach_console();
+        let enabled = args[2] == "on";
+        core::autostart::set_autostart_enabled(enabled)
+            .map_err(|e| format!("автозапуск: {e}"))?;
+        println!(
+            "[OK] автозапуск {}",
+            if enabled { "включён" } else { "выключен" }
+        );
+        return Ok(());
+    }
+
+    // Single-instance (Unix): второй запуск показывает окно первого и выходит.
+    let play_smoke = args.len() > 1 && args[1] == "--play-smoke";
+    #[cfg(unix)]
+    let instance_guard = {
+        let mode = if play_smoke {
+            core::instance::LaunchMode::Headless
+        } else {
+            core::instance::LaunchMode::Gui
+        };
+        match core::instance::acquire(mode) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) if play_smoke => {
+                eprintln!("[ERROR] YaMusic уже запущен: smoke-режим не может занять аудио и MPRIS.");
+                std::process::exit(2);
+            }
+            Ok(None) => {
+                println!("[INFO] YaMusic уже запущен — окно первого экземпляра поднято.");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[WARN] single-instance недоступен: {e}");
+                None
+            }
+        }
+    };
 
     // Загрузка сохраненной конфигурации (громкость)
     let config = core::config::load_config();
@@ -80,6 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Запуск PlayerService в Tokio рантайме
     let smtc: core::smtc::SharedSmtc = Default::default();
     let wake_ui: core::smtc::WakeUi = Default::default();
+    let tray: core::tray::SharedTray = Default::default();
     let (player_cmd_tx, player_event_rx) = PlayerService::spawn(
         api_client,
         audio_cmd_tx,
@@ -87,7 +140,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_volume,
         smtc.clone(),
         wake_ui.clone(),
+        tray.clone(),
     );
+
+    // Трей поднимается в фоне: при отсутствии SNI-хоста приложение живёт без него.
+    #[cfg(target_os = "linux")]
+    {
+        let cell = tray.clone();
+        let cmd_tx = player_cmd_tx.clone();
+        let can_hide = core::window_control::can_hide();
+        tokio::spawn(async move {
+            match core::tray::TrayService::new(cmd_tx, can_hide).await {
+                Ok(service) => {
+                    *cell.lock().await = Some(service);
+                }
+                Err(e) => eprintln!("[WARN] трей не создан: {e}"),
+            }
+        });
+    }
+
+    // Приёмник второго запуска: сокет поднимается после сервиса, но до UI.
+    #[cfg(unix)]
+    if let Some(guard) = instance_guard.as_ref() {
+        if let Err(e) = core::instance::serve(guard, player_cmd_tx.clone()) {
+            eprintln!("[WARN] single-instance: {e}");
+        }
+    }
 
     // Восстанавливаем последний прослушанный трек и контекст очереди из конфигурации (на паузе)
     if let Some(mut last_track) = config.last_track {
@@ -113,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // CLI Smoke тест воспроизведения
-    if args.len() > 1 && args[1] == "--play-smoke" {
+    if play_smoke {
         #[cfg(target_os = "windows")]
         attach_console();
         run_play_smoke(player_cmd_tx, player_event_rx).await;
@@ -121,10 +199,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Без токена окно должно быть видимым, иначе onboarding не покажется.
-    // На Linux трея пока нет, поэтому скрытый старт оставил бы процесс без окна.
-    let start_in_tray = cfg!(target_os = "windows")
+    // Скрытый старт — только там, где окно реально можно вернуть.
+    #[cfg(target_os = "windows")]
+    let tray_capable = true;
+    #[cfg(target_os = "linux")]
+    let tray_capable = core::window_control::can_hide();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let tray_capable = false;
+
+    let start_in_tray = tray_capable
         && initial_authenticated
         && args.iter().any(|a| a == "--tray" || a == "--minimized");
+
 
     // Запуск GUI приложения eframe/egui
     ui::run_desktop_app(

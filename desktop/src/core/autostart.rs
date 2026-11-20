@@ -105,10 +105,18 @@ mod win32 {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+#[path = "autostart_xdg.rs"]
+mod xdg;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod win32 {
     pub fn is_autostart_enabled() -> bool { false }
     pub fn set_autostart_enabled(_enabled: bool) -> Result<(), String> { Ok(()) }
 }
 
+#[cfg(target_os = "linux")]
+pub use xdg::{is_autostart_enabled, set_autostart_enabled};
+
+#[cfg(not(target_os = "linux"))]
 pub use win32::*;

@@ -1,6 +1,6 @@
 # ROADMAP — следующий этап YaMusic Native
 
-Состояние на 2026-11-20: карточки 1–24 и P0-1 (MPRIS в фоне) закрыты; вход в приложении — 2026-11-19; `cargo test --workspace` — 51/51, Linux-сборка рабочая.
+Состояние на 2026-11-21: карточки 1–24, P0-1 (MPRIS в фоне) и P0-2 (Linux-трей, автозапуск XDG, уведомления, single-instance) закрыты; вход в приложении — 2026-11-19; `cargo test --workspace` — 75/75, Linux-сборка рабочая.
 
 Документ фиксирует следующий этап: сначала закрыть фоновые сценарии, затем — паритет с официальным клиентом. Формат — не финальные карточки, а приоритизированный список; выбранный пункт разворачивается в карточки с критериями и тестами.
 
@@ -17,30 +17,27 @@
 - `RefreshMpris` после поздней инициализации контроллера; обложка — HTTPS `artUrl` (temp-файл только Windows).
 - UI на Linux больше не пишет в MPRIS; Windows-путь сохранён. `Seek` ±10 с / `SeekBy` ±amount с клампом; `Raise` через `WakeUi`.
 
-**Проверено:** `cargo test --workspace` — 51/51; live-smoke при скрытом окне — `position` 14.07 → 19.06 за 5 с, Play/Pause, absolute/relative seek, metadata и обложка. `Raise`-колбэк срабатывает, но окно на scratchpad не фокусируется — best effort, P0-2.
+**Проверено:** `cargo test --workspace` — 51/51; live-smoke при скрытом окне — `position` 14.07 → 19.06 за 5 с, Play/Pause, absolute/relative seek, metadata и обложка. `Raise`-колбэк срабатывает, но окно на scratchpad не фокусируется — решается в карточке 2 (Linux-трей/управление окном).
 
 **Оценка:** 1–2 дня.
 
-### 2. Linux: трей, автозапуск, уведомления, single-instance
+### 2. Linux: трей, автозапуск, уведомления, single-instance ✅
 
-**Статус:** `ПОДТВЕРЖДЕНО`.
+**Статус:** сделано 2026-11-21 (карточки 1–5 из плана Linux-трея).
 
-**Проблема:**
-- `desktop/src/ui/mod.rs`: при `close_requested` и `is_playing` окно скрывается через `ViewportCommand::Visible(false)`.
-- `desktop/src/core/tray/mod.rs` целиком под `#[cfg(target_os = "windows")]`; на Linux трея нет.
-- `desktop/src/main.rs`: `--tray`/`--minimized` на Linux раньше стартовал с `with_visible(false)`; теперь скрытый старт отключён, но close-to-tray всё ещё прячет окно.
-- Итог: процесс играет, но вернуть окно нечем; второй запуск создаёт второй экземпляр.
+**Сделано:**
+- **Трей:** SNI через `ksni 0.3.7` (zbus 5), меню Play/Pause, Next, Prev, «Показать», «Скрыть», «Выход», tooltip с треком, иконка ARGB32. Состояние обновляет `PlayerService` (`SharedTray`), не UI.
+- **Окно:** `core/window_control.rs`, Hyprland IPC `hl.dsp.focus` / `hl.dsp.window.move` с селектором `address:` своего окна (по PID). «Карман» — `special:yamusic`, возврат на прежний workspace.
+- **Закрытие:** скрытие только при `can_hide() && tray_ready`; сначала действие, потом `CancelClose`. Нет трея — честный выход.
+- **Второй запуск:** `core/instance.rs`, flock в `$XDG_RUNTIME_DIR` + unix-сокет; вторичный шлёт `show` и выходит.
+- **Уведомления:** `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `notifications_mode`, дедуп по треку, `replaces_id`.
+- **Выход:** `save_volume` + `libc::_exit(0)` — `std::process::exit` зависает на очистке stdio.
 
-**Что сделать:**
-- Linux-трей через SNI: кандидат — `ksni` (pure Rust, без GTK; в GNOME нужен AppIndicator extension). Меню: Play/Pause, Next, Prev, Show/Hide, Quit; tooltip с треком.
-- Уведомления о смене трека через D-Bus (`notify-rust` или прямой `org.freedesktop.Notifications`).
-- Автозапуск через XDG: `~/.config/autostart/yamusic.desktop`.
-- Single-instance: блокировка/DBus-имя; второй запуск показывает окно первого.
-- Fallback, если трей не хотим: на Linux close = quit, а не hide.
+**Проверено:** `cargo test --workspace` — 75/75; живьём — SNI зарегистрирован в quickshell, меню отдаёт все пункты, `--tray` уводит окно в карман, «Показать» возвращает на прежний workspace, «Скрыть» убирает обратно, «Выход» завершает процесс; уведомление отправлено (id > 0).
 
-**Готово, когда:** закрыл окно во время игры → иконка в трее/Waybar, клик возвращает окно; `--tray` не прячет приложение безвозвратно; второй запуск фокусирует первый.
+**Осталось:** ничего по п.2; упаковка (`packaging/`) и документация закрыты в тот же день.
 
-**Оценка:** 2–4 дня.
+**Оценка:** 2–4 дня (фактически M1 ~4 дня из-за Wayland).
 
 ---
 
@@ -59,7 +56,7 @@
 - После входа `PlayerService` сразу запускает `LoadLikedTracks` и `LoadUserPlaylists`, без перезапуска; дисковый кэш лайков сбрасывается, чтобы не показать коллекцию предыдущего аккаунта.
 - В настройках появился блок «Аккаунт»: имя пользователя, статус Плюса, ошибка проверки и кнопка «Войти заново» (выход из аккаунта с удалением `token.json` и маркером `logged_out`, который блокирует авто-импорт из LevelDB).
 - `token.json` на Unix пишется с правами `0600`.
-- `--tray`/`--minimized` больше не скрывает окно без токена; на Linux скрытый старт отключён до появления трея.
+- `--tray`/`--minimized` больше не скрывает окно без токена; на Linux скрытый старт работает при `can_hide() && tray_ready` (до 2026-11-21 был отключён).
 
 **Осталось опционально:** хранение токена в OS keyring с fallback на файл.
 
@@ -197,11 +194,13 @@
 
 ### 14. Упаковка и установка
 
-**Что это значит:** в git нет `.desktop`-файла, иконок и рецепта сборки пакета. Локальный `~/.local/share/applications/yamusic.desktop` существует только на этой машине и в репозиторий не попадёт.
+**Что это значит:** базовая упаковка уже в git: `packaging/yamusic.desktop`,
+`packaging/icons/yamusic-{16,22,24,32,48}.png`, `packaging/install.sh`
+(install/--uninstall, без sudo, с backup). Осталось: системный пакет,
+release-артефакты и запуск из произвольного cwd.
 
 **Что сделать:**
-- `packaging/yamusic.desktop`, `packaging/icons/yamusic.png` (и размеры), `packaging/PKGBUILD` для Arch/AUR.
-- Install script или Makefile: бинарник в `~/.local/bin`, desktop-файл в `~/.local/share/applications`, иконка в `~/.local/share/icons`.
+- `packaging/PKGBUILD` для Arch/AUR.
 - Release-артефакты: Linux tar.gz + Windows zip, checksums.
 - Проверить запуск установленного бинарника из произвольного cwd (сейчас `downloads/` зависит от cwd).
 
@@ -212,12 +211,12 @@
 ## Порядок работ
 
 1. ✅ MPRIS-фон полностью + seek (2026-11-20; live-smoke пройден).
-2. Linux-трей, автозапуск, уведомления, single-instance.
+2. ✅ Linux-трей, автозапуск XDG, уведомления, single-instance, упаковка (2026-11-21).
 3. Офлайн-режим — флагман v0.2.
 4. Волна 2.0.
 5. Тексты.
 6. Плейлисты, поиск, качество, таймер сна.
-7. CI и упаковка.
+7. CI и release-артефакты.
 
 ## Не берём сейчас
 

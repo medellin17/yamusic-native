@@ -75,11 +75,25 @@ pub fn run_desktop_app(
         Box::new(move |cc| {
             {
                 let ctx = cc.egui_ctx.clone();
+                #[cfg(target_os = "linux")]
+                let ctx_for_pending = ctx.clone();
                 *wake_ui.lock().unwrap() = Some(Box::new(move || {
-                    // MPRIS `Raise`: показать и сфокусировать окно, даже если оно свёрнуто.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    // MPRIS/трей `Raise`: на Wayland окно двигает только композитор.
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::core::window_control::show(Some(&ctx));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                 }));
+                // Показ, пришедший до регистрации колбэка (второй запуск).
+                #[cfg(target_os = "linux")]
+                if crate::core::window_control::take_pending_show() {
+                    crate::core::window_control::show(Some(&ctx_for_pending));
+                }
             }
             Ok(Box::new(DesktopApp::new(
                 player_cmd_tx,
@@ -87,6 +101,7 @@ pub fn run_desktop_app(
                 initial_volume,
                 initial_authenticated,
                 smtc,
+                start_in_tray,
             )))
         }),
     )
@@ -147,11 +162,34 @@ struct NavSnapshot {
     search_results: Option<SearchResult>,
 }
 
+/// Можно ли спрятать окно так, чтобы пользователь смог его вернуть.
+fn can_hide_to_tray() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::core::window_control::can_hide() && crate::core::tray::is_ready()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 pub struct DesktopApp {
     player_cmd_tx: UnboundedSender<PlayerCommand>,
     player_event_rx: UnboundedReceiver<PlayerEvent>,
 
     // Контекст и состояние воспроизведения
+    /// `--tray`: окно нужно спрятать, как только трей реально готов.
+    #[cfg(target_os = "linux")]
+    pending_start_hide: bool,
+    #[cfg(target_os = "linux")]
+    pending_start_hide_deadline: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    pending_start_hide_since: Instant,
     playback_mode: PlaybackMode,
     current_station: WaveStation,
     wave_subtab: WaveSubTab,
@@ -536,7 +574,10 @@ impl DesktopApp {
         initial_volume: f32,
         initial_authenticated: bool,
         smtc: crate::core::smtc::SharedSmtc,
+        start_in_tray: bool,
     ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = start_in_tray;
         // Запускаем фоновую синхронизацию любимых треков, пользовательских плейлистов и получение очереди
         let _ = player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
         let _ = player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
@@ -566,6 +607,12 @@ impl DesktopApp {
             current_track_id: None,
             current_cover_url: None,
             is_playing: false,
+            #[cfg(target_os = "linux")]
+            pending_start_hide: start_in_tray,
+            #[cfg(target_os = "linux")]
+            pending_start_hide_deadline: None,
+            #[cfg(target_os = "linux")]
+            pending_start_hide_since: Instant::now(),
             position: Duration::ZERO,
             duration: Duration::from_secs(180),
             volume: initial_volume.clamp(0.0, 1.0),
@@ -1937,6 +1984,51 @@ impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(not(target_os = "windows"))]
         let _ = frame;
+
+        // Фокус нужен уведомлениям: после скрытия окна кадры прекращаются,
+        // поэтому значение должно быть выставлено до этого.
+        #[cfg(target_os = "linux")]
+        // `ViewportInfo::focused` на Wayland приходит как None, поэтому берём
+        // `InputState::focused` — его выставляет egui-winit по событиям окна.
+        crate::core::window_control::set_focused(ctx.input(|i| i.focused));
+
+        // `--tray`: прячем окно, только когда иконка уже зарегистрирована.
+        #[cfg(target_os = "linux")]
+        if self.pending_start_hide {
+            if crate::core::window_control::is_hidden() {
+                self.pending_start_hide = false;
+            } else if !crate::core::window_control::own_window_mapped() {
+                // Окно ещё не замаплено: `window.move` вернёт `ok` впустую.
+                if self.pending_start_hide_since.elapsed() > Duration::from_secs(20) {
+                    self.pending_start_hide = false;
+                    eprintln!("[WARN] --tray: окно не появилось, скрывать нечего");
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            } else {
+                let deadline = *self
+                    .pending_start_hide_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(6));
+
+                if crate::core::tray::is_ready() {
+                    let _ = crate::core::window_control::hide(Some(ctx));
+                    if crate::core::window_control::is_hidden() {
+                        self.pending_start_hide = false;
+                    } else if Instant::now() >= deadline {
+                        self.pending_start_hide = false;
+                        eprintln!("[WARN] --tray: не удалось скрыть окно, остаётся видимым");
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
+                } else if Instant::now() >= deadline {
+                    self.pending_start_hide = false;
+                    eprintln!("[WARN] --tray: трей не готов, окно остаётся видимым");
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
+
         let menu_open_at_start = ctx.is_context_menu_open();
         if menu_open_at_start {
             self.suppress_row_frames = 5;
@@ -1998,13 +2090,30 @@ impl eframe::App for DesktopApp {
         // Если музыка играет — сворачиваем в системный трей, продолжая играть.
         // Если музыка на паузе / остановлена — закрываем приложение полностью.
         if ctx.input(|i| i.viewport().close_requested()) {
+            #[cfg(target_os = "windows")]
             if self.is_playing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                #[cfg(target_os = "windows")]
                 if let Some(tray) = &self.tray {
                     tray.hide_window();
                 }
-                #[cfg(not(target_os = "windows"))]
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use crate::core::window_control::{
+                    can_hide, close_action, hide, is_hidden, CloseAction,
+                };
+                if close_action(can_hide(), crate::core::tray::is_ready(), self.is_playing)
+                    == CloseAction::Hide
+                    && hide(Some(ctx))
+                    && is_hidden()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                // hide() не удался или трея нет — закрытие не отменяем.
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            if self.is_playing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -2164,8 +2273,15 @@ impl eframe::App for DesktopApp {
                         }
                         // Если приложение стартовало свёрнутым с недействительным токеном,
                         // показываем окно с экраном входа.
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        #[cfg(target_os = "linux")]
+                        {
+                            crate::core::window_control::show(Some(ctx));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
                     }
                 }
                 PlayerEvent::UserPlaylistsLoaded(playlists) => {
@@ -3064,22 +3180,26 @@ impl eframe::App for DesktopApp {
 
                             ui.add_space(4.0);
 
-                            let tray_btn = egui::Button::new(
-                                egui::RichText::new("📥 В трей")
-                                    .font(FontId::proportional(11.0))
-                                    .color(Color32::from_rgb(170, 175, 190)),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(56.0, 24.0));
+                            if can_hide_to_tray() {
+                                let tray_btn = egui::Button::new(
+                                    egui::RichText::new("📥 В трей")
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgb(170, 175, 190)),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(56.0, 24.0));
 
-                            if ui.add(tray_btn).on_hover_text("Свернуть окно в системный трей Windows").clicked() {
-                                #[cfg(target_os = "windows")]
-                                if let Some(tray) = &self.tray {
-                                    tray.hide_window();
+                                if ui.add(tray_btn).on_hover_text("Свернуть окно в системный трей").clicked() {
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(tray) = &self.tray {
+                                        tray.hide_window();
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        let _ = crate::core::window_control::hide(Some(ctx));
+                                    }
                                 }
-                                #[cfg(not(target_os = "windows"))]
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             }
 
                             ui.add_space(4.0);
@@ -6080,32 +6200,51 @@ impl eframe::App for DesktopApp {
 
                                     ui.add_space(16.0);
 
-                                    // Блок: Системная интеграция Windows
+                                    // Блок: системная интеграция (свой набор на каждой ОС)
                                     ui.group(|ui| {
                                         ui.set_width(ui.available_width());
                                         ui.label(
-                                            egui::RichText::new("🪟 Интеграция с Windows")
-                                                .font(FontId::proportional(15.0))
-                                                .color(Color32::from_rgb(255, 204, 0))
-                                                .strong(),
+                                            egui::RichText::new(if cfg!(target_os = "windows") {
+                                                "🪟 Интеграция с Windows"
+                                            } else {
+                                                "🐧 Системная интеграция"
+                                            })
+                                            .font(FontId::proportional(15.0))
+                                            .color(Color32::from_rgb(255, 204, 0))
+                                            .strong(),
                                         );
                                         ui.add_space(8.0);
 
                                         let mut is_auto = crate::core::autostart::is_autostart_enabled();
-                                        if ui.checkbox(&mut is_auto, "Автозапуск со стартом Windows (в системном трее)").changed() {
-                                            let _ = crate::core::autostart::set_autostart_enabled(is_auto);
+                                        let autostart_label = if cfg!(target_os = "windows") {
+                                            "Автозапуск со стартом Windows (в системном трее)"
+                                        } else {
+                                            "Запускать при входе в систему"
+                                        };
+                                        if ui.checkbox(&mut is_auto, autostart_label).changed() {
+                                            if let Err(err) = crate::core::autostart::set_autostart_enabled(is_auto) {
+                                                self.status_text = format!("Автозапуск: {err}");
+                                            }
                                         }
                                         ui.label(
-                                            egui::RichText::new("При включении плеер стартует с Windows свернутым в трей с ключом --tray")
-                                                .font(FontId::proportional(11.0))
-                                                .color(Color32::from_rgb(130, 135, 150)),
+                                            egui::RichText::new(if cfg!(target_os = "windows") {
+                                                "При включении плеер стартует с Windows свернутым в трей с ключом --tray"
+                                            } else {
+                                                "При включении плеер стартует при входе и сворачивается в трей"
+                                            })
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgb(130, 135, 150)),
                                         );
 
                                         ui.add_space(10.0);
                                         ui.label(
-                                            egui::RichText::new("• Системный трей: сворачивание на [X] при активном воспроизведении\n• Всплывающие уведомления: показ названия трека при смене в фоне\n• Windows SMTC: управление через мультимедийные клавиши и Bluetooth")
-                                                .font(FontId::proportional(12.0))
-                                                .color(Color32::from_rgb(170, 175, 190)),
+                                            egui::RichText::new(if cfg!(target_os = "windows") {
+                                                "• Системный трей: сворачивание на [X] при активном воспроизведении\n• Всплывающие уведомления: показ названия трека при смене в фоне\n• Windows SMTC: управление через мультимедийные клавиши и Bluetooth"
+                                            } else {
+                                                "• Трей: сворачивание на [X] при активном воспроизведении\n• Медиаклавиши и MPRIS: playerctl, Bluetooth, панель рабочего стола\n• Уведомления о смене трека: когда окно не в фокусе (notifications_mode)"
+                                            })
+                                            .font(FontId::proportional(12.0))
+                                            .color(Color32::from_rgb(170, 175, 190)),
                                         );
                                     });
 
@@ -7941,7 +8080,7 @@ mod tests {
     fn test_autoscroll_click_to_scroll_and_hold_drag() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default());
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default(), false);
 
         let ctx = egui::Context::default();
         let scroll_rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(500.0, 500.0));

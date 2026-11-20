@@ -582,10 +582,21 @@ mod win32 {
 #[cfg(target_os = "windows")]
 pub use win32::TrayService;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::{is_ready, SharedTray, TrayService, TrayState};
+
+/// Заглушка для платформ без Linux-трея: сервис живёт в UI, как на Windows.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Default)]
+pub struct SharedTray;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct TrayService;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl TrayService {
     pub fn show_window(&self) {}
     pub fn hide_window(&self) {}

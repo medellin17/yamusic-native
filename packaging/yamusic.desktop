@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Yandex Music Native
+GenericName=Music Player
+Comment=Lightweight Native Yandex Music Desktop Client in Rust
+Exec=yamusic-desktop
+Icon=yamusic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
+StartupWMClass=yamusic

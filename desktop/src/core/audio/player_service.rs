@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender as StdSender;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -36,6 +36,8 @@ pub enum PlayerCommand {
     SeekBy { forward: bool, amount: Duration },
     /// Развернуть и сфокусировать окно (MPRIS `Raise`)
     RaiseWindow,
+    /// Корректно завершить приложение (пункт «Выход» в трее)
+    Quit,
     /// Установить OAuth-токен Яндекс Музыки (валидируется через /account/status)
     SetAuthToken(String),
     /// Сбросить текущую сессию без удаления сохранённого токена (для повторного входа)
@@ -396,11 +398,16 @@ pub struct PlayerService {
     current_position: Duration,
     smtc: crate::core::smtc::SharedSmtc,
     wake_ui: crate::core::smtc::WakeUi,
+    tray: crate::core::tray::SharedTray,
     last_volume_save: Option<Instant>,
     pending_volume_save: bool,
     /// Поколение авторизации: старые фоновые задачи не должны применять результаты
     /// после смены/сброса аккаунта.
     auth_epoch: std::sync::Arc<AtomicU64>,
+
+    notifications_mode: crate::core::notifications::NotificationsMode,
+    last_notified_track: Option<String>,
+    notification_id: std::sync::Arc<AtomicU32>,
 
     lastfm_client: Option<crate::core::scrobbler::LastFmClient>,
     lastfm_session_key: Option<String>,
@@ -428,6 +435,7 @@ impl PlayerService {
         initial_volume: f32,
         smtc: crate::core::smtc::SharedSmtc,
         wake_ui: crate::core::smtc::WakeUi,
+        tray: crate::core::tray::SharedTray,
     ) -> (UnboundedSender<PlayerCommand>, UnboundedReceiver<PlayerEvent>) {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
@@ -480,6 +488,10 @@ impl PlayerService {
             current_position: Duration::ZERO,
             smtc,
             wake_ui,
+            tray,
+            notifications_mode: cfg.notifications_mode,
+            last_notified_track: None,
+            notification_id: std::sync::Arc::new(AtomicU32::new(0)),
             last_volume_save: None,
             pending_volume_save: false,
             auth_epoch: auth_epoch.clone(),
@@ -672,6 +684,72 @@ impl PlayerService {
     /// Публикует текущий статус и позицию в MPRIS (на Linux; на других ОС — no-op).
     fn publish_smtc_playback(&self) {
         crate::core::smtc::publish_playback(&self.smtc, self.is_playing, self.current_position);
+        self.publish_tray();
+    }
+
+    /// Уведомление о реально заигравшем треке (не о восстановленной сессии).
+    fn maybe_notify(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(track) = self.current_track.clone() else {
+                return;
+            };
+            let track_id = track.id_string();
+            let focused = crate::core::window_control::is_focused();
+            if !crate::core::notifications::should_notify(
+                self.notifications_mode,
+                focused,
+                &track_id,
+                self.last_notified_track.as_deref(),
+            ) {
+                return;
+            }
+
+            self.last_notified_track = Some(track_id);
+            crate::core::notifications::spawn_track(
+                track.title.clone(),
+                track.artist_names(),
+                self.notification_id.clone(),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.notifications_mode, &self.notification_id);
+        }
+    }
+
+    /// Снимок «что играет» для трея. Работает независимо от кадров UI,
+    /// обновление уходит в отдельную задачу с таймаутом внутри трея.
+    fn publish_tray(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let state = crate::core::tray::TrayState {
+                title: self
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default(),
+                artist: self
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.artist_names())
+                    .unwrap_or_default(),
+                is_playing: self.is_playing,
+            };
+            let tray = self.tray.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let guard = tray.lock().await;
+                    if let Some(service) = guard.as_ref() {
+                        service.update_state(state).await;
+                    }
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self.tray;
+        }
     }
 
     async fn handle_command(&mut self, cmd: PlayerCommand) {
@@ -813,7 +891,24 @@ impl PlayerService {
                 self.publish_smtc_playback();
             }
             PlayerCommand::RaiseWindow => {
+                #[cfg(target_os = "linux")]
+                crate::core::window_control::request_show(&self.wake_ui);
+                #[cfg(not(target_os = "linux"))]
                 crate::core::smtc::wake_ui(&self.wake_ui);
+            }
+            PlayerCommand::Quit => {
+                // Безусловная запись: throttled-сохранение могло отложить
+                // последнее значение, а завершение — не дать ему дойти.
+                crate::core::config::save_volume(self.volume);
+                // `process::exit` зависает на очистке stdio (глобальную
+                // блокировку держит другой поток), а кадров UI у скрытого окна
+                // нет. `_exit` завершает процесс сразу, минуя atexit.
+                #[cfg(unix)]
+                unsafe {
+                    libc::_exit(0)
+                };
+                #[cfg(not(unix))]
+                std::process::exit(0);
             }
             PlayerCommand::RefreshMpris => {
                 crate::core::smtc::publish_volume(&self.smtc, self.volume);
@@ -1650,6 +1745,7 @@ impl PlayerService {
                 }
 
                 crate::core::smtc::publish_track(&self.smtc, &track, dur);
+                self.publish_tray();
                 let _ = self.event_tx.send(PlayerEvent::TrackStarted {
                     track,
                     duration: dur,
@@ -2221,6 +2317,7 @@ impl PlayerService {
             duration: dur,
         });
         crate::core::smtc::publish_track(&self.smtc, &track, dur);
+        self.publish_tray();
 
         // 2. МГНОВЕННЫЙ СТАРТ ИЗ КЭША: если трек уже в RAM-кэше (предзагружен или из истории) — 0 мс!
         if let Some(bytes) = self.get_cached_track_bytes(&track_id) {
@@ -2472,6 +2569,7 @@ impl PlayerService {
             AudioEvent::PlaybackStarted { .. } => {
                 self.is_playing = true;
                 self.publish_smtc_playback();
+                self.maybe_notify();
                 if let Some(tr) = self.scrobble_tracker.as_mut() {
                     tr.last_resume_instant = Some(Instant::now());
                 }
@@ -2629,7 +2727,7 @@ mod tests {
     async fn test_queue_enqueue_and_remove() {
         let (audio_tx, _) = std::sync::mpsc::channel();
         let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5, Default::default(), Default::default());
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_ev_rx, 0.5, Default::default(), Default::default(), Default::default());
 
         let t1 = make_test_track(1, "Трек 1");
         let t2 = make_test_track(2, "Трек 2");
@@ -2760,7 +2858,7 @@ mod tests {
     async fn test_playlist_bidirectional_navigation() {
         let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
         let (_event_tx, audio_event_rx) = unbounded_channel();
-        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5, Default::default(), Default::default());
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(None, audio_tx, audio_event_rx, 0.5, Default::default(), Default::default(), Default::default());
 
         let tracks = vec![
             make_test_track(0, "Track 0"),

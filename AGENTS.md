@@ -23,7 +23,7 @@
 - `desktop/src/core/config.rs` — персистентная конфигурация (`config.json`)
 - `desktop/src/ui/` — гибридный GUI на `eframe`: полноценное окно плеера (`WindowMode::Full`) + бесшовный режим прозрачного Always-On-Top мини-плеера (`WindowMode::Hud`, кнопка `🗗 HUD` / `F11`), асинхронный `ImageCache`
 - `hud/src/` — автономный WinRT SMTC оверлей под Windows для управления внешними плеерами
-- `.context/` — отчёты ревью планов и верификации кода (`PLAN_REVIEW.md`)
+- `.context/` — локальные отчёты ревью и верификации (gitignored; в репозиторий не входят)
 
 ## Правила проекта
 - Никаких прав Администратора: приложения работают в обычном User Context.
@@ -34,5 +34,10 @@
 - Кроссплатформенность: пути к конфигам через `get_app_dir()` (XDG на Linux, APPDATA на Windows); Windows-онли API изолируются через `#[cfg(windows)]`.
 - Свойства MPRIS на Linux (`Volume`, `Metadata`, `PlaybackStatus`, `Position`) публикует только `PlayerService` (`publish_*`), никогда UI: `update()` не идёт при скрытом окне, а эхо `AudioEvent::VolumeChanged` откатывает громкость. Windows-медиаконтроллер COM `!Send` остаётся в UI.
 - Windows-медиаконтроллер COM `!Send`: он живёт только в UI (поле `Option<SmtcService>`), на Linux — общий хэндл `SharedSmtc = Arc<Mutex<Option<SmtcService>>>`. Объём-API `souvlaki` есть только на Linux, поэтому вызовы под `#[cfg(target_os = "linux")]`.
+- Linux-трей (SNI, `ksni`) и его состояние живут в `PlayerService` (`SharedTray`), не в UI: `update()` не вызывается, когда окно в `special:yamusic`. `Handle::update` — с таймаутом 200 мс, чтобы не блокировать командный цикл.
+- Single-instance (`core/instance.rs`): `flock` в `$XDG_RUNTIME_DIR` + unix-сокет; первый экземпляр слушает `show`, второй показывает окно и выходит. `--play-smoke` берёт лок в режиме «занято → ошибка».
+- Окно на Wayland двигает только композитор: `core/window_control.rs` (Hyprland IPC, селектор `address:` своего окна по PID). `ViewportCommand::Visible/Focus` на Wayland — no-op.
+- Уведомления — `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `notifications_mode` (`off`/`when_focused_out`/`always`); отправка в отдельной задаче с таймаутом.
+- Выход из трея — `libc::_exit(0)` после `save_volume`: `std::process::exit` зависает на очистке stdio.
 
 ## Документация проекта: см. [INDEX.md](INDEX.md)
