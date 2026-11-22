@@ -69,6 +69,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("can hide window: {}", core::window_control::can_hide());
             // В CLI трей не создаётся (process-local READY), поэтому не врём.
             println!("tray ready: n/a (создаётся в GUI)");
+            println!(
+                "autostart entry: {}",
+                core::autostart::exec_from_file().unwrap_or_else(|| "нет".into())
+            );
+            println!("uses_tray: {}", core::autostart::uses_tray());
         }
         println!("autostart: {}", core::autostart::is_autostart_enabled());
         return Ok(());
@@ -83,6 +88,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[OK] автозапуск {}",
             if enabled { "включён" } else { "выключен" }
         );
+        return Ok(());
+    }
+    if args.len() > 2 && args[1] == "--set-autostart-show-window" {
+        #[cfg(target_os = "windows")]
+        attach_console();
+        #[cfg(target_os = "linux")]
+        {
+            let show = args[2] == "on";
+            core::autostart::set_show_window(show)
+                .map_err(|e| format!("автозапуск: {e}"))?;
+            println!(
+                "[OK] окно при автозапуске: {}",
+                if show { "показывать" } else { "трей" }
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("[ERROR] --set-autostart-show-window доступен только на Linux");
+        }
         return Ok(());
     }
 

@@ -282,10 +282,17 @@ pub struct DesktopApp {
 
     // Режим окна (Полный плеер vs Плавающий HUD)
     window_mode: WindowMode,
+    /// На Hyprland вход в HUD отложен на кадр: сначала применяется MinInnerSize.
+    #[cfg(target_os = "linux")]
+    pending_hud_enter: bool,
     hud_anim_progress: f32,
     hud_last_hover_time: Instant,
     hud_is_hovered: bool,
     hud_volume_toast: Option<Instant>,
+    /// Единоразовый WARN, если композитор не уменьшил окно (не спамить каждый кадр).
+    hud_geometry_warned: bool,
+    /// Первый кадр HUD видит размер предыдущего кадра — проверку откладываем.
+    hud_entered_at: Instant,
     saved_unmute_volume: f32,
     yandex_icon_texture: Option<TextureHandle>,
 
@@ -672,10 +679,14 @@ impl DesktopApp {
             request_search_focus: false,
             image_cache: ImageCache::new(),
             window_mode: WindowMode::Full,
+            #[cfg(target_os = "linux")]
+            pending_hud_enter: false,
             hud_anim_progress: 0.0,
             hud_last_hover_time: Instant::now() - Duration::from_secs(5),
             hud_is_hovered: false,
             hud_volume_toast: None,
+            hud_geometry_warned: false,
+            hud_entered_at: Instant::now(),
             saved_unmute_volume: if initial_volume > 0.05 { initial_volume } else { 0.7 },
             yandex_icon_texture: None,
             is_authenticated: initial_authenticated,
@@ -879,9 +890,30 @@ impl DesktopApp {
     }
 
     pub fn switch_to_hud(&mut self, ctx: &egui::Context) {
+        if self.window_mode == WindowMode::Hud {
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        if crate::core::window_control::hud_supported() {
+            if self.pending_hud_enter {
+                return;
+            }
+            // winit ставит xdg min_size=880x500 при создании окна; без снижения
+            // композиторный resize до 380x74 откатывается назад. ViewportCommand
+            // применяется в конце кадра, поэтому вход в HUD — следующим кадром.
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(380.0, 74.0)));
+            self.pending_hud_enter = true;
+            ctx.request_repaint();
+            return;
+        }
+
+        // X11 / не-Hyprland Wayland / Windows — прежний путь без изменений.
         self.window_mode = WindowMode::Hud;
         self.hud_anim_progress = 0.0;
         self.hud_last_hover_time = Instant::now() - Duration::from_secs(5);
+        self.hud_geometry_warned = false;
+        self.hud_entered_at = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(380.0, 74.0)));
@@ -895,12 +927,44 @@ impl DesktopApp {
     }
 
     pub fn switch_to_full(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if crate::core::window_control::hud_supported() {
+            let was_pending = self.pending_hud_enter;
+            self.pending_hud_enter = false;
+            if self.window_mode == WindowMode::Full
+                && !crate::core::window_control::hud_props_live()
+            {
+                if was_pending {
+                    // Отменили вход до применения MinInnerSize — вернуть хинт.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+                        880.0, 500.0,
+                    )));
+                }
+                return;
+            }
+            if let Some(selector) = crate::core::window_control::hud_selector() {
+                let _ = crate::core::window_control::exit_hud(&selector);
+            }
+            self.window_mode = WindowMode::Full;
+            self.hud_is_hovered = false;
+            self.hud_anim_progress = 0.0;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(880.0, 500.0)));
+            ctx.request_repaint();
+            return; // на Hyprland остальные ViewportCommand — no-op или вред
+        }
+
+        if self.window_mode == WindowMode::Full {
+            return;
+        }
         self.window_mode = WindowMode::Full;
+        self.hud_is_hovered = false;
+        // F3: max снимаем ДО Resizable(true), иначе winit перечитает залипший max.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::splat(f32::INFINITY)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(880.0, 500.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1040.0, 640.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(880.0, 500.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
 
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = self.app_hwnd {
@@ -1991,6 +2055,50 @@ impl eframe::App for DesktopApp {
         // `ViewportInfo::focused` на Wayland приходит как None, поэтому берём
         // `InputState::focused` — его выставляет egui-winit по событиям окна.
         crate::core::window_control::set_focused(ctx.input(|i| i.focused));
+
+        // HUD снят вне UI-потока (hide/show из трея): возвращаем полный режим,
+        // иначе прозрачное окно нарисует капсулу посреди полного UI (B5).
+        #[cfg(target_os = "linux")]
+        if crate::core::window_control::take_hud_mode_reset() {
+            self.window_mode = WindowMode::Full;
+            self.hud_is_hovered = false;
+            self.hud_anim_progress = 0.0;
+            self.hud_volume_toast = None;
+            ctx.request_repaint();
+        }
+        // show() из tokio отменяет отложенное скрытие: иначе следующий кадр
+        // снова спрячет только что показанное окно.
+        #[cfg(target_os = "linux")]
+        if crate::core::window_control::take_start_hide_cancel() {
+            self.pending_start_hide = false;
+        }
+
+        // Вход в HUD на Hyprland: предыдущий кадр применил MinInnerSize(380,74),
+        // теперь композиторный resize не откатится к xdg min_size=880x500.
+        #[cfg(target_os = "linux")]
+        if self.pending_hud_enter {
+            self.pending_hud_enter = false;
+            if self.window_mode == WindowMode::Full {
+                let ok = crate::core::window_control::hud_selector()
+                    .map(|selector| crate::core::window_control::enter_hud(&selector))
+                    .unwrap_or(false);
+                if ok {
+                    self.window_mode = WindowMode::Hud;
+                    self.hud_anim_progress = 0.0;
+                    self.hud_last_hover_time = Instant::now() - Duration::from_secs(5);
+                    self.hud_geometry_warned = false;
+                    self.hud_entered_at = Instant::now();
+                    ctx.request_repaint();
+                } else {
+                    eprintln!(
+                        "[WARN] HUD: композитор не применил капсулу, остаёмся в полном окне"
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+                        880.0, 500.0,
+                    )));
+                }
+            }
+        }
 
         // `--tray`: прячем окно, только когда иконка уже зарегистрирована.
         #[cfg(target_os = "linux")]
@@ -6230,11 +6338,39 @@ impl eframe::App for DesktopApp {
                                             egui::RichText::new(if cfg!(target_os = "windows") {
                                                 "При включении плеер стартует с Windows свернутым в трей с ключом --tray"
                                             } else {
-                                                "При включении плеер стартует при входе и сворачивается в трей"
+                                                "При включении плеер стартует при входе: по умолчанию в трей, с опцией ниже — с окном"
                                             })
                                             .font(FontId::proportional(11.0))
                                             .color(Color32::from_rgb(130, 135, 150)),
                                         );
+
+                                        #[cfg(target_os = "linux")]
+                                        if is_auto {
+                                            let mut show_window =
+                                                !crate::core::autostart::uses_tray();
+                                            if ui
+                                                .checkbox(
+                                                    &mut show_window,
+                                                    "Показывать окно при автозапуске",
+                                                )
+                                                .changed()
+                                            {
+                                                if let Err(err) =
+                                                    crate::core::autostart::set_show_window(show_window)
+                                                {
+                                                    self.status_text =
+                                                        format!("Автозапуск: {err}");
+                                                }
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Изменение применится к следующему входу: uwsm пересоберёт \
+                                                     user-юнит (app-yamusic\\x2ddesktop@autostart.service) при логине.",
+                                                )
+                                                .font(FontId::proportional(11.0))
+                                                .color(Color32::from_rgb(130, 135, 150)),
+                                            );
+                                        }
 
                                         ui.add_space(10.0);
                                         ui.label(
@@ -6554,6 +6690,18 @@ impl eframe::App for DesktopApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Два разных диагноза одного приёма, не путать:
+        // 1) std::process::exit зависает на очистке stdio (глобальную блокировку
+        //    держит другой поток) — см. PlayerCommand::Quit;
+        // 2) на Wayland teardown EGL гонится с потоком smithay-clipboard и даёт SEGV.
+        // Оба лечатся одним: не разворачивать atexit/Drop.
+        // Следствия: instance.sock остаётся (безвредно, перезаписывается при старте),
+        // иконка SNI снимается не мгновенно, буферы stdio не сбрасываются.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::_exit(0)
+        };
+        #[cfg(not(target_os = "linux"))]
         std::process::exit(0);
     }
 }
@@ -6761,6 +6909,18 @@ impl DesktopApp {
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = self.app_hwnd {
             win_overlay::ensure_hud_visible_and_topmost(hwnd);
+        }
+
+        // Один WARN на переход: покадровый при 10 Гц испортил бы журнал.
+        // Первые ~800 мс доступный rect ещё от предыдущего кадра — не врём.
+        if !self.hud_geometry_warned
+            && self.hud_entered_at.elapsed() > Duration::from_millis(800)
+        {
+            let width = ctx.available_rect().width();
+            if width > 600.0 {
+                self.hud_geometry_warned = true;
+                eprintln!("[WARN] HUD: окно не уменьшено (ширина {width:.0})");
+            }
         }
 
         // 1. Расчет плавной анимации раскрытия капсулы (Debounce 700 мс при уходе мыши)

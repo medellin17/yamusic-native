@@ -36,8 +36,9 @@
 - Windows-медиаконтроллер COM `!Send`: он живёт только в UI (поле `Option<SmtcService>`), на Linux — общий хэндл `SharedSmtc = Arc<Mutex<Option<SmtcService>>>`. Объём-API `souvlaki` есть только на Linux, поэтому вызовы под `#[cfg(target_os = "linux")]`.
 - Linux-трей (SNI, `ksni`) и его состояние живут в `PlayerService` (`SharedTray`), не в UI: `update()` не вызывается, когда окно в `special:yamusic`. `Handle::update` — с таймаутом 200 мс, чтобы не блокировать командный цикл.
 - Single-instance (`core/instance.rs`): `flock` в `$XDG_RUNTIME_DIR` + unix-сокет; первый экземпляр слушает `show`, второй показывает окно и выходит. `--play-smoke` берёт лок в режиме «занято → ошибка».
-- Окно на Wayland двигает только композитор: `core/window_control.rs` (Hyprland IPC, селектор `address:` своего окна по PID). `ViewportCommand::Visible/Focus` на Wayland — no-op.
+- Окно на Wayland двигает только композитор: `core/window_control.rs` (Hyprland IPC, селектор `address:` своего окна по PID). `ViewportCommand::Visible/Focus` на Wayland — no-op. HUD на Hyprland — транзакция `enter_hud`/`exit_hud` (`float`/`set_prop`/`resize`/`center`/`alter_zorder`) с проверкой `clients -j`; из `ViewportCommand` там только `MinInnerSize` (снижение xdg `min_size` до 380×74 и возврат 880×500), вход в HUD отложен на кадр.
+- `window_mode` синхронизируется с композитором: `exit_hud` ставит `HUD_MODE_RESET`, `update()` дренирует токен в `WindowMode::Full` (hide/show из трея идут вне UI-потока). `enter_hud`/`exit_hud`/`show()` сериализованы мьютексом.
 - Уведомления — `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `notifications_mode` (`off`/`when_focused_out`/`always`); отправка в отдельной задаче с таймаутом.
-- Выход из трея — `libc::_exit(0)` после `save_volume`: `std::process::exit` зависает на очистке stdio.
+- Выход из трея и закрытие окна — `libc::_exit(0)` на Linux: `std::process::exit` зависает на очистке stdio, а teardown EGL на Wayland гонится с потоком `smithay-clipboard` и даёт SEGV. `_exit` не запускает `Drop`, поэтому `instance.sock` остаётся (безвредно).
 
 ## Документация проекта: см. [INDEX.md](INDEX.md)

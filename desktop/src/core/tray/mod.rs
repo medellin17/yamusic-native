@@ -593,6 +593,12 @@ pub use linux::{is_ready, SharedTray, TrayService, TrayState};
 #[derive(Clone, Default)]
 pub struct SharedTray;
 
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // UI-вызовы под cfg(target_os = "linux")
+pub fn is_ready() -> bool {
+    false
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 pub struct TrayService;
 

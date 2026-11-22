@@ -108,9 +108,11 @@
 
 ## 11. Бесшовный режим HUD в едином приложении (`WindowMode::Hud`)
 - **Переключение без перезапуска:**
-  - Приложение `yamusic-desktop` поддерживает переключение между `WindowMode::Full` (1000x640 с рамками) и `WindowMode::Hud` (380x74 без рамок, Always-on-Top, с прозрачным фоном `[0, 0, 0, 0]`).
+  - Приложение `yamusic-desktop` поддерживает переключение между `WindowMode::Full` (1040x640 с рамками) и `WindowMode::Hud` (380x74 без рамок, Always-on-Top, с прозрачным фоном `[0, 0, 0, 0]`).
   - Переключение осуществляется кнопкой «🗗 HUD» в панели воспроизведения, кнопкой «🗖» в карточке мини-плеера или глобальной клавишей **`F11`**.
-  - Команды `send_viewport_cmd(ViewportCommand::Decorations/WindowLevel/InnerSize/Resizable)` динамически трансформируют окно в рантайме без разрыва аудиопотока и без потери очереди воспроизведения.
+  - **Linux + Hyprland:** HUD целиком ведёт композитор — `window_control::enter_hud`/`exit_hud` (`float`, `set_prop border_size/rounding/no_shadow`, `resize`, `center`, `alter_zorder`); из `ViewportCommand` на Hyprland отправляется только `MinInnerSize` (снижение xdg `min_size` до 380×74 перед входом и восстановление 880×500 при выходе), потому что без этого композиторный resize откатывается к хинту winit. Вход отложен на кадр: `MinInnerSize` применяется в конце кадра. Остальные `ViewportCommand` (размер, уровень, декорации, фокус) на Hyprland не отправляются — они no-op или вредны. На X11 и не-Hyprland Wayland остаётся прежний путь `Decorations/WindowLevel/InnerSize/Resizable`.
+  - `enter_hud` — транзакция: снимок размера, проверка итогового состояния по `clients -j`, откат только применённых шагов (включая размер). `exit_hud` — no-op, если HUD-свойства не живут; иначе снимает свойства, возвращает прежний размер и делает `float off`.
+  - `window_mode` обязан следовать за композитором: `exit_hud` ставит `HUD_MODE_RESET`, `update()` дренирует его и возвращает `WindowMode::Full`. Это закрывает hide/show из трея, которые идут вне UI-потока, и не даёт прозрачной капсуле рисоваться посреди полного окна. `enter_hud`/`exit_hud`/`show()` сериализованы одним мьютексом.
 - **Инвариант оверлея и изоляция от Alt+Tab (`WS_EX_TOOLWINDOW`):**
   - При переходе в `WindowMode::Hud` окну динамически назначается стиль `WS_EX_TOOLWINDOW` (и снимается `WS_EX_APPWINDOW`), а также подтверждается флаг `HWND_TOPMOST`.
   - Это предотвращает типичный баг Windows DWM: окно без рамок (`WS_POPUP`), оставшееся обычным приложением (`WS_EX_APPWINDOW`), автоматически минимизируется DWM или теряет приоритет Always-On-Top при переключении фокуса на другое приложение через Alt+Tab или при сворачивании на рабочий стол (Win+D).
@@ -236,19 +238,20 @@
   - Функция `is_autostart_enabled()` проверяет реальное наличие ключа в реестре при каждом открытии меню или настроек.
 - **Поддержка аргументов командной строки:**
   - При запуске с ключом `--tray` или `--minimized` окно создается скрытым (`with_visible(false)`), фоновые службы (audio, SMTC, tray, hotkeys) инициализируются незаметно для пользователя. Исключение — нет сохранённого токена (нужен onboarding).
-  - **Linux:** `--tray` работает только при `can_hide() && tray_ready`; окно уезжает в `special:yamusic` после первого маппинга (ретрай до 6 с). `Visible(false)` на Wayland — no-op, поэтому скрытие делает композитор.
+  - **Linux:** `--tray` работает только при `can_hide() && tray_ready`; окно уезжает в `special:yamusic` после первого маппинга (ретрай до 6 с). `Visible(false)` на Wayland — no-op, поэтому скрытие делает композитор. Готовность трея переармируется долгоживущим опросом SNI-хоста (2–5 с), поэтому после рестарта оболочки иконка возвращается, а `READY` не остаётся навсегда `false`.
   - Управление автозапуском на Windows доступно из контекстного меню трея (флажок `MF_CHECKED`) и в `Tab::Settings`; на Linux — только в `Tab::Settings`.
 - **Linux (XDG):**
   - `~/.config/autostart/yamusic-desktop.desktop`; `uwsm` импортирует запись в systemd user units и учитывает `Hidden=true` / `X-GNOME-Autostart-enabled=false`.
-  - `Exec` — абсолютный `current_exe()` в кавычках, `%` → `%%`, `"`/`` ` ``/`$`/`\` экранируются; `--tray` пишется только при `can_hide()`. Готовность трея проверяет сам `--tray` при входе и при её отсутствии оставляет окно видимым.
-  - Запись атомарная (tmp + rename), ошибка показывается в настройках, а не глотается.
+  - `Exec` — абсолютный `current_exe()` в кавычках, `%` → `%%`, `"`/`` ` ``/`$`/`\` экранируются; `--tray` пишется только при `can_hide()` и выключенной опции «Показывать окно при автозапуске». Источник истины о поведении — сам `Exec` (`uses_tray()`); нет файла → исторический дефолт «трей».
+  - Запись `.desktop` атомарная (tmp + rename), ошибка показывается в настройках, а не глотается. `set_show_window` не создаёт файл при выключенном автозапуске (иначе включал бы его побочно).
+  - `config.json` тоже пишется атомарно (tmp + rename): выход через `_exit` не даёт «дописать», а обрезанный JSON теряет `lastfm_*`/`last_track`.
 
 - **Linux: трей, второй запуск и уведомления:**
-  - SNI-трей (`ksni 0.3.7`, zbus 5) живёт в `PlayerService` (`SharedTray`); готовность — отдельный `tray_ready` (probe watcher'а + `watcher_online/offline`), а не результат `spawn()`.
+  - SNI-трей (`ksni 0.3.7`, zbus 5) живёт в `PlayerService` (`SharedTray`); готовность — отдельный `tray_ready` (probe watcher'а + `watcher_online/offline` + долгоживущий цикл переармирования), а не результат `spawn()`.
   - Single-instance: `flock` в `$XDG_RUNTIME_DIR/yamusic-desktop` + unix-сокет; второй экземпляр шлёт `show` и выходит, первичный поднимает окно через `RaiseWindow`.
-  - Окно на Wayland двигает композитор: `core/window_control.rs`, Hyprland IPC, селектор `address:` своего окна (класс неоднозначен при двух экземплярах). «Карман» — `special:yamusic`, возврат — на прежний workspace.
+  - Окно на Wayland двигает композитор: `core/window_control.rs`, Hyprland IPC, селектор `address:` своего окна (класс неоднозначен при двух экземплярах). «Карман» — `special:yamusic`; `show()` возвращает окно из **любого** `special:*` на существующий обычный workspace своего монитора (по `j/monitors`/`j/workspaces`, без выдуманного `"1"`), `hide()` не запоминает `special:*`.
   - Уведомления: `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `AppConfig.notifications_mode` (`off` / `when_focused_out` / `always`), дедуп по треку, отправка в отдельной задаче с таймаутом 500 мс.
-  - Выход из трея: `save_volume` + `libc::_exit(0)`; `std::process::exit` в этом процессе зависает на очистке stdio.
+  - Выход из трея и закрытие окна: `libc::_exit(0)` (на Linux). Два разных диагноза одного приёма: (1) `std::process::exit` зависает на очистке stdio; (2) на Wayland teardown EGL гонится с потоком `smithay-clipboard` и даёт SEGV. `_exit` не запускает `Drop`: `instance.sock` остаётся (безвредно), иконка SNI снимается не мгновенно, буферы stdio не сбрасываются.
 
 ## 20. Изоляция геометрии нижней панели плеера (`player_bar`)
 - **Геометрическая изоляция 3 зон:**

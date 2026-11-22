@@ -49,7 +49,6 @@ pub struct YaTray {
 impl TrayService {
     pub async fn new(cmd_tx: UnboundedSender<PlayerCommand>, can_hide: bool) -> Result<Self, String> {
         let present = watcher_present().await;
-        READY.store(present, Ordering::SeqCst);
         let ready = Arc::new(AtomicBool::new(present));
         let tray = YaTray {
             cmd_tx,
@@ -63,10 +62,18 @@ impl TrayService {
             .spawn()
             .await
             .map_err(|e| format!("ksni: {e}"))?;
+        // Публикуем готовность только после успешного spawn: иначе close-to-tray
+        // спрячет окно без иконки.
+        READY.store(present, Ordering::SeqCst);
 
-        if !ready.load(Ordering::SeqCst) {
-            watch_for_watcher(ready.clone());
+        if present {
+            eprintln!("[OK] трей зарегистрирован (SNI watcher найден)");
+        } else {
+            eprintln!("[WARN] SNI-хост не найден — ждём регистрации");
         }
+        // Цикл нужен и при готовом трее: после рестарта хоста READY должен
+        // восстановиться сам, а не только по watcher_online.
+        watch_for_watcher(ready.clone());
 
         Ok(Self { handle, ready })
     }
@@ -127,12 +134,16 @@ impl Tray for YaTray {
     }
 
     fn watcher_online(&self) {
-        self.ready.store(true, Ordering::SeqCst);
+        if !self.ready.swap(true, Ordering::SeqCst) {
+            eprintln!("[OK] трей перерегистрирован (SNI-хост снова доступен)");
+        }
         READY.store(true, Ordering::SeqCst);
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.ready.store(false, Ordering::SeqCst);
+        if self.ready.swap(false, Ordering::SeqCst) {
+            eprintln!("[WARN] трей отключился (SNI-хост недоступен)");
+        }
         READY.store(false, Ordering::SeqCst);
         true
     }
@@ -236,22 +247,22 @@ async fn watcher_present() -> bool {
 
 fn watch_for_watcher(ready: Arc<AtomicBool>) {
     tokio::spawn(async move {
-        let Ok(connection) = zbus::Connection::session().await else {
-            return;
-        };
-        let Ok(proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
-            return;
-        };
-
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let Ok(name) = zbus::names::BusName::try_from(WATCHER) else {
-                return;
-            };
-            if proxy.name_has_owner(name).await.unwrap_or(false) {
-                ready.store(true, Ordering::SeqCst);
+        let mut delay = Duration::from_millis(500);
+        loop {
+            tokio::time::sleep(delay).await;
+            let present = watcher_present().await;
+            if present {
+                if !ready.swap(true, Ordering::SeqCst) {
+                    eprintln!("[OK] SNI-хост снова доступен, трей зарегистрирован");
+                }
                 READY.store(true, Ordering::SeqCst);
-                return;
+                delay = Duration::from_secs(5);
+            } else {
+                if ready.swap(false, Ordering::SeqCst) {
+                    eprintln!("[WARN] SNI-хост пропал, трей отключён");
+                }
+                READY.store(false, Ordering::SeqCst);
+                delay = Duration::from_secs(2);
             }
         }
     });

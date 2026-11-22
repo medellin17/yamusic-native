@@ -2,7 +2,7 @@
 confidence: high
 status: active
 valid_from: 2026-10-11
-last_verified: 2026-11-21
+last_verified: 2026-11-22
 ---
 
 # YaMusic HUD — Индекс документации и архитектуры
@@ -29,8 +29,9 @@ last_verified: 2026-11-21
 - `cargo run -p yamusic-desktop -- --auth-url` — получить OAuth-ссылку для входа.
 - `cargo run -p yamusic-desktop -- --set-token <token>` — сохранить токен без GUI.
 - `cargo run -p yamusic-desktop -- --wave-smoke` — smoke-тест API клиента и Моей Волны.
-- `cargo run -p yamusic-desktop -- --diagnose` — platform, autostart; на Linux дополнительно backend окна и can_hide.
+- `cargo run -p yamusic-desktop -- --diagnose` — platform, autostart; на Linux дополнительно backend окна, can_hide, строка `Exec` из `.desktop` и `uses_tray`.
 - `cargo run -p yamusic-desktop -- --set-autostart on|off` — включить/выключить автозапуск без GUI.
+- `cargo run -p yamusic-desktop -- --set-autostart-show-window on|off` — автозапуск с окном или в трее (Linux, только при включённом автозапуске).
 - `cargo run -p yamusic-desktop -- --play-smoke` — полный сквозной smoke-тест автономного аудиодвижка (загрузка потока, WASAPI/PipeWire, автопереключение треков).
 - `cargo run -p yamusic-hud` — запуск Always-On-Display стеклянного виджета-оверлея (Windows).
 - `cargo run -p yamusic-hud -- --cli` — CLI smoke-тест WinRT SMTC (Windows: сессия и трек внешнего плеера).
@@ -65,7 +66,7 @@ yamusic-hud/
         │   ├── smtc/         # Windows SMTC / Linux MPRIS (D-Bus): SharedSmtc, publish_volume/track/playback/position, медиаклавиши и Bluetooth
         │   ├── tray/         # Трей: Windows Win32 / Linux SNI (ksni); меню, tooltip, Quit
         │   ├── instance.rs   # Single-instance: flock + unix-сокет (Linux)
-        │   ├── window_control.rs # Показ/скрытие окна на Wayland (Hyprland IPC, special:yamusic)
+        │   ├── window_control.rs # Показ/скрытие окна на Wayland (Hyprland IPC, любой special:*, HUD-транзакция)
         │   ├── notifications.rs  # Уведомления о смене трека (org.freedesktop.Notifications)
         │   └── autostart.rs  # Автозапуск: реестр Windows / XDG autostart на Linux
         └── ui/               # Нативный GUI (Хаб станций Моей Волны, Коллекция, Настройки, Хоткеи, Win32 Overlay)

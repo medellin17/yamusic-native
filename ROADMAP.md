@@ -27,11 +27,11 @@
 
 **Сделано:**
 - **Трей:** SNI через `ksni 0.3.7` (zbus 5), меню Play/Pause, Next, Prev, «Показать», «Скрыть», «Выход», tooltip с треком, иконка ARGB32. Состояние обновляет `PlayerService` (`SharedTray`), не UI.
-- **Окно:** `core/window_control.rs`, Hyprland IPC `hl.dsp.focus` / `hl.dsp.window.move` с селектором `address:` своего окна (по PID). «Карман» — `special:yamusic`, возврат на прежний workspace.
+- **Окно:** `core/window_control.rs`, Hyprland IPC `hl.dsp.focus` / `hl.dsp.window.move` с селектором `address:` своего окна (по PID). «Карман» — `special:yamusic`; `show()` возвращает из любого `special:*` на существующий обычный workspace своего монитора, `hide()` не запоминает special.
 - **Закрытие:** скрытие только при `can_hide() && tray_ready`; сначала действие, потом `CancelClose`. Нет трея — честный выход.
 - **Второй запуск:** `core/instance.rs`, flock в `$XDG_RUNTIME_DIR` + unix-сокет; вторичный шлёт `show` и выходит.
 - **Уведомления:** `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `notifications_mode`, дедуп по треку, `replaces_id`.
-- **Выход:** `save_volume` + `libc::_exit(0)` — `std::process::exit` зависает на очистке stdio.
+- **Выход:** из трея и при закрытии окна — `libc::_exit(0)`: `std::process::exit` зависает на очистке stdio, а teardown EGL гонится с `smithay-clipboard` и даёт SEGV.
 
 **Проверено:** `cargo test --workspace` — 75/75; живьём — SNI зарегистрирован в quickshell, меню отдаёт все пункты, `--tray` уводит окно в карман, «Показать» возвращает на прежний workspace, «Скрыть» убирает обратно, «Выход» завершает процесс; уведомление отправлено (id > 0).
 

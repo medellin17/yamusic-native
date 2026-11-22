@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use crate::core::api::Track;
 
@@ -94,11 +94,20 @@ pub fn load_config() -> AppConfig {
     initial_config
 }
 
+/// Пишет файл через tmp+rename: `_exit` не может показать читателю половину JSON.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp"); // config.json -> config.json.tmp
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)
+}
+
 /// Сохраняет конфигурацию на диск
 pub fn save_config(config: &AppConfig) {
-    let path = get_config_file_path();
-    if let Ok(json) = serde_json::to_string_pretty(config) {
-        let _ = fs::write(path, json);
+    let Ok(json) = serde_json::to_string_pretty(config) else {
+        return;
+    };
+    if let Err(err) = write_atomic(&get_config_file_path(), &json) {
+        eprintln!("[WARN] config: не удалось сохранить: {err}");
     }
 }
 
@@ -528,5 +537,31 @@ mod tests {
         let (k, s) = creds.unwrap();
         assert_eq!(k.len(), 32);
         assert_eq!(s.len(), 32);
+    }
+
+    #[test]
+    fn write_atomic_replaces_without_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "yamusic-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        write_atomic(&path, "{\"volume\":0.1}").unwrap();
+        write_atomic(&path, "{\"volume\":0.2}").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"volume\":0.2}");
+        assert!(!dir.join("config.json.tmp").exists());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "в каталоге остался лишний файл"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -116,7 +116,28 @@ mod win32 {
 }
 
 #[cfg(target_os = "linux")]
-pub use xdg::{is_autostart_enabled, set_autostart_enabled};
+pub use xdg::{
+    exec_from_file, is_autostart_enabled, set_autostart_enabled, set_show_window, uses_tray,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub use win32::*;
+
+// Заглушки, чтобы Linux-only UI/CLI-код не ломал сборку остальных платформ.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn uses_tray() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn exec_from_file() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_show_window(_show: bool) -> Result<(), String> {
+    Err("XDG-автозапуск доступен только на Linux".into())
+}
