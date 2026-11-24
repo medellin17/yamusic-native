@@ -3043,7 +3043,7 @@ impl eframe::App for DesktopApp {
                                         .fill(Color32::TRANSPARENT)
                                         .frame(false);
                                         let dl_resp = ui.add(dl_btn);
-                                        if dl_resp.on_hover_text("Скачать трек на компьютер (downloads/)").clicked() {
+                                        if dl_resp.on_hover_text("Скачать трек в папку загрузок").clicked() {
                                             self.status_text = format!("Скачивание: {}...", track.title);
                                             let _ = self.player_cmd_tx.send(PlayerCommand::DownloadTrack(track.clone()));
                                         }
@@ -6664,7 +6664,7 @@ impl eframe::App for DesktopApp {
                                             );
 
                                             ui.add_space(12.0);
-                                            if ui.button("📂  Открыть папку в Проводнике").clicked() {
+                                            if ui.button("📂  Открыть папку загрузок").clicked() {
                                                 crate::core::config::open_in_explorer(&dl_dir);
                                             }
                                         });
