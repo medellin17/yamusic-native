@@ -275,10 +275,13 @@ pub enum PlayerEvent {
         track: Track,
         is_liked: bool,
     },
-    /// Изменен статус сохранения альбома («Мои альбомы»)
+    /// Изменен статус сохранения альбома («Мои альбомы»).
+    /// `reverted = true` — событие отката после ошибки API: UI должен обновить
+    /// состояние, но не показывать «успешный» тост.
     AlbumLikeChanged {
         album: Album,
         is_liked: bool,
+        reverted: bool,
     },
     /// Изменилось состояние воспроизведения (играет / на паузе)
     PlaybackStateChanged {
@@ -1530,6 +1533,7 @@ impl PlayerService {
                 let _ = self.event_tx.send(PlayerEvent::AlbumLikeChanged {
                     album: album.clone(),
                     is_liked: new_state,
+                    reverted: false,
                 });
 
                 if let Some(api) = self.api_client.clone() {
@@ -1946,6 +1950,7 @@ impl PlayerService {
                 let _ = self.event_tx.send(PlayerEvent::AlbumLikeChanged {
                     album,
                     is_liked: was_liked,
+                    reverted: true,
                 });
             }
             PlayerCommand::DownloadTrack(track) => {

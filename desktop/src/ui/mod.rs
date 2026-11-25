@@ -1022,6 +1022,16 @@ impl DesktopApp {
         (clicked, hovered)
     }
 
+    /// Регистрирует клик по всей карточке альбома ДО её содержимого.
+    /// В egui клик достаётся последнему зарегистрированному виджету, поэтому
+    /// фоновая зона карточки должна быть добавлена раньше сердца и других кнопок,
+    /// иначе она перехватывает их клики (см. `render_album_heart`).
+    /// Курсор компоновки не двигает — карточка рендерится сразу после этого.
+    fn begin_album_card_click(ui: &mut egui::Ui, size: Vec2, id_salt: &str) -> egui::Response {
+        let rect = Rect::from_min_size(ui.cursor().min, size);
+        ui.interact(rect, ui.id().with(id_salt), egui::Sense::click())
+    }
+
     /// Рендерит сердце сохранения альбома в правом верхнем углу обложки.
     /// Возвращает, было ли сердце нажато в этом кадре. Клик по сердцу НЕ должен
     /// открывать альбом — вызывающий гасит клик карточки этим флагом
@@ -1059,6 +1069,9 @@ impl DesktopApp {
             FontId::proportional(18.0),
             heart_color,
         );
+        if heart_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         heart_resp
             .on_hover_text(if is_liked {
                 "Удалить альбом из сохранённых"
@@ -2461,7 +2474,7 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::LikedAlbumIdsLoaded(ids) => {
                     self.liked_album_ids = ids.into_iter().collect();
                 }
-                PlayerEvent::AlbumLikeChanged { album, is_liked } => {
+                PlayerEvent::AlbumLikeChanged { album, is_liked, reverted } => {
                     let album_id = album.id_string();
                     if is_liked {
                         self.liked_album_ids.insert(album_id.clone());
@@ -2472,15 +2485,20 @@ impl eframe::App for DesktopApp {
                         if self.albums_loaded
                             && !self.liked_albums.iter().any(|a| a.id_string() == album_id)
                         {
-                            self.liked_albums.push(album);
+                            // Новые сохранённые альбомы сервер отдаёт первыми.
+                            self.liked_albums.insert(0, album);
                         }
-                        self.status_text = "Альбом сохранён".to_string();
+                        if !reverted {
+                            self.status_text = "Альбом сохранён".to_string();
+                        }
                     } else {
                         self.liked_album_ids.remove(&album_id);
                         if self.albums_loaded {
                             self.liked_albums.retain(|a| a.id_string() != album_id);
                         }
-                        self.status_text = "Альбом удалён из сохранённых".to_string();
+                        if !reverted {
+                            self.status_text = "Альбом удалён из сохранённых".to_string();
+                        }
                     }
                 }
                 PlayerEvent::PlaylistDetailsLoaded { playlist, tracks } => {
@@ -4599,13 +4617,18 @@ impl eframe::App for DesktopApp {
                                                             let card_w = 150.0;
                                                             let card_h = 200.0;
                                                             let is_liked = self.liked_album_ids.contains(&alb.id_string());
+                                                            let card_resp = Self::begin_album_card_click(
+                                                                ui,
+                                                                Vec2::new(card_w + 20.0, card_h + 20.0),
+                                                                "album_card_click",
+                                                            );
                                                             let card_frame = egui::Frame::none()
                                                                 .fill(Color32::from_rgb(22, 24, 31))
                                                                 .rounding(Rounding::same(10.0))
                                                                 .inner_margin(egui::Margin::same(10.0));
 
                                                             let mut heart_clicked = false;
-                                                            let card_resp = card_frame.show(ui, |ui| {
+                                                            let _card_frame = card_frame.show(ui, |ui| {
                                                                 ui.set_width(card_w);
                                                                 ui.set_min_height(card_h);
                                                                 ui.vertical(|ui| {
@@ -4660,11 +4683,10 @@ impl eframe::App for DesktopApp {
                                                                 });
                                                             });
 
-                                                            let click_resp = card_resp.response.interact(egui::Sense::click());
-                                                            if click_resp.hovered() && !heart_clicked {
+                                                            if card_resp.hovered() && !heart_clicked {
                                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                             }
-                                                            if click_resp.clicked() && !heart_clicked {
+                                                            if card_resp.clicked() && !heart_clicked {
                                                                 if let Some(id) = alb.id_u64() {
                                                                     open_alb_id = Some(id);
                                                                 }
@@ -5393,13 +5415,18 @@ impl eframe::App for DesktopApp {
                                                                 let card_h = 245.0;
                                                                 let is_liked = self.liked_album_ids.contains(&alb.id_string());
                                                                 let mut heart_clicked = false;
+                                                                let card_resp = Self::begin_album_card_click(
+                                                                    ui,
+                                                                    Vec2::new(card_w + 20.0, card_h + 20.0),
+                                                                    "album_card_click",
+                                                                );
 
                                                                 let frame = egui::Frame::none()
                                                                     .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
                                                                     .rounding(Rounding::same(8.0))
                                                                     .inner_margin(egui::Margin::same(10.0));
 
-                                                                let card_resp = frame.show(ui, |ui| {
+                                                                let _frame = frame.show(ui, |ui| {
                                                                     ui.set_width(card_w);
                                                                     ui.set_height(card_h);
                                                                     ui.vertical(|ui| {
@@ -5473,7 +5500,7 @@ impl eframe::App for DesktopApp {
                                                             });
                                                             });
 
-                                                                if card_resp.response.interact(egui::Sense::click()).clicked() && !heart_clicked {
+                                                                if card_resp.clicked() && !heart_clicked {
                                                                     if let Some(id) = alb.id_u64() {
                                                                         open_alb_id = Some(id);
                                                                     }
@@ -6259,13 +6286,18 @@ impl eframe::App for DesktopApp {
                                                             let card_h = 215.0;
                                                             let is_liked = self.liked_album_ids.contains(&alb.id_string());
                                                             let mut heart_clicked = false;
+                                                            let card_resp = Self::begin_album_card_click(
+                                                                ui,
+                                                                Vec2::new(card_w + 20.0, card_h + 20.0),
+                                                                "album_card_click",
+                                                            );
 
                                                             let frame = egui::Frame::none()
                                                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
                                                                 .rounding(Rounding::same(8.0))
                                                                 .inner_margin(egui::Margin::same(10.0));
 
-                                                            let card_resp = frame.show(ui, |ui| {
+                                                            let _frame = frame.show(ui, |ui| {
                                                                 ui.set_width(card_w);
                                                                 ui.set_height(card_h);
                                                                 ui.vertical(|ui| {
@@ -6318,7 +6350,7 @@ impl eframe::App for DesktopApp {
                                                         });
                                                         });
 
-                                                            if card_resp.response.interact(egui::Sense::click()).clicked() && !heart_clicked {
+                                                            if card_resp.clicked() && !heart_clicked {
                                                                 if let Some(id) = alb.id_u64() {
                                                                     open_alb_id = Some(id);
                                                                 }
@@ -8526,6 +8558,94 @@ mod tests {
             app.handle_autoscroll(ctx, scroll_rect);
         });
         assert!(app.autoscroll.is_none(), "Autoscroll must deactivate immediately on MMB release when dragged");
+    }
+
+    /// Регрессия на порядок регистрации кликов в карточке альбома:
+    /// фоновая зона карточки регистрируется ДО сердца, поэтому клик по сердцу
+    /// должен достаться сердцу, а не открытию альбома.
+    #[test]
+    fn test_album_heart_click_wins_over_card_surface() {
+        use std::cell::Cell;
+
+        const CARD_W: f32 = 150.0;
+        const CARD_H: f32 = 200.0;
+
+        struct Pass {
+            heart_rect: Cell<Rect>,
+            card_rect: Cell<Rect>,
+            heart_clicked: Cell<bool>,
+            card_clicked: Cell<bool>,
+        }
+
+        impl Pass {
+            fn new() -> Self {
+                Self {
+                    heart_rect: Cell::new(Rect::NOTHING),
+                    card_rect: Cell::new(Rect::NOTHING),
+                    heart_clicked: Cell::new(false),
+                    card_clicked: Cell::new(false),
+                }
+            }
+
+            fn run(&self, ctx: &egui::Context, pos: Pos2, button: Option<bool>) {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = button {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let card = DesktopApp::begin_album_card_click(
+                            ui,
+                            Vec2::new(CARD_W + 20.0, CARD_H + 20.0),
+                            "album_card_click",
+                        );
+                        self.card_rect.set(card.rect);
+                        let cover_rect =
+                            Rect::from_min_size(ui.cursor().min, Vec2::new(130.0, 130.0));
+                        self.heart_rect.set(Rect::from_min_size(
+                            cover_rect.min + Vec2::new(90.0, 8.0),
+                            Vec2::new(32.0, 32.0),
+                        ));
+                        self.heart_clicked
+                            .set(DesktopApp::render_album_heart(ui, cover_rect, false, true));
+                        self.card_clicked.set(card.clicked());
+                    });
+                });
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let probe = Pass::new();
+        probe.run(&ctx, Pos2::new(-100.0, -100.0), None);
+        let heart = probe.heart_rect.get();
+        let card = probe.card_rect.get();
+        assert!(card.contains_rect(heart), "сердце должно лежать внутри карточки");
+
+        // Клик по сердцу: забирает сердце, карточка не открывается.
+        let heart_pass = Pass::new();
+        heart_pass.run(&ctx, heart.center(), None);
+        heart_pass.run(&ctx, heart.center(), Some(true));
+        heart_pass.run(&ctx, heart.center(), Some(false));
+        assert!(heart_pass.heart_clicked.get(), "клик по сердцу должен давать heart_clicked");
+        assert!(!heart_pass.card_clicked.get(), "карточка не должна перехватывать клик по сердцу");
+
+        // Клик по телу карточки: открывает карточку, сердце не срабатывает.
+        let body_pos = Pos2::new(card.center().x, card.max.y - 20.0);
+        let card_pass = Pass::new();
+        card_pass.run(&ctx, body_pos, None);
+        card_pass.run(&ctx, body_pos, Some(true));
+        card_pass.run(&ctx, body_pos, Some(false));
+        assert!(!card_pass.heart_clicked.get(), "клик мимо сердца не должен его активировать");
+        assert!(card_pass.card_clicked.get(), "клик по телу карточки должен её открывать");
     }
 }
 
