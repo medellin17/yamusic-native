@@ -48,6 +48,10 @@ pub enum PlayerCommand {
     LoadUserPlaylists,
     /// Загрузить список сохраненных (лайкнутых) альбомов пользователя
     LoadLikedAlbums,
+    /// Лёгко загрузить список id сохраненных альбомов (без метаданных)
+    LoadLikedAlbumIds,
+    /// Переключить сохранение альбома в «Мои альбомы»
+    ToggleAlbumLike(Album),
     /// Загрузить треки конкретного плейлиста по kind
     LoadPlaylistDetails { kind: u64 },
     /// Загрузить метаданные и треки альбома по album_id
@@ -156,6 +160,21 @@ pub enum PlayerCommand {
         epoch: u64,
         had_cache: bool,
     },
+    /// Внутренняя команда: синхронизация загруженных id сохраненных альбомов
+    /// в кэш сервиса. `epoch` защищает от применения результата после смены аккаунта.
+    #[doc(hidden)]
+    InternalLikedAlbumIdsLoaded {
+        ids: Vec<String>,
+        epoch: u64,
+    },
+    /// Внутренняя команда: откат оптимистичного состояния лайка альбома
+    /// после ошибки API. `epoch` защищает от применения результата после смены аккаунта.
+    #[doc(hidden)]
+    InternalAlbumLikeRollback {
+        album: Album,
+        was_liked: bool,
+        epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -211,6 +230,8 @@ pub enum PlayerEvent {
     UserPlaylistsLoaded(Vec<Playlist>),
     /// Список сохраненных альбомов пользователя загружен
     LikedAlbumsLoaded(Vec<Album>),
+    /// Список id сохраненных альбомов пользователя загружен (лёгкий синхронизационный список)
+    LikedAlbumIdsLoaded(Vec<String>),
     /// Список сохраненных исполнителей пользователя загружен
     LikedArtistsLoaded(Vec<Artist>),
     /// Новый плейлист успешно создан
@@ -252,6 +273,11 @@ pub enum PlayerEvent {
     /// Изменен статус лайка трека
     LikeStatusChanged {
         track: Track,
+        is_liked: bool,
+    },
+    /// Изменен статус сохранения альбома («Мои альбомы»)
+    AlbumLikeChanged {
+        album: Album,
         is_liked: bool,
     },
     /// Изменилось состояние воспроизведения (играет / на паузе)
@@ -386,6 +412,9 @@ pub struct PlayerService {
     played_seconds: f64,
     cached_liked_tracks: Option<Vec<Track>>,
     liked_track_ids: HashSet<String>,
+    /// Источник истины: id сохраненных альбомов («Мои альбомы»).
+    /// Статус лайка не выводится из объекта альбома — в API нет поля `liked`.
+    liked_album_ids: HashSet<String>,
     is_shuffle: bool,
     repeat_mode: RepeatMode,
     current_playlist_tracks: Vec<Track>,
@@ -445,6 +474,9 @@ impl PlayerService {
             .as_ref()
             .map(|tracks| tracks.iter().map(|t| t.id_string()).collect())
             .unwrap_or_default();
+        // Кэш id сохраненных альбомов: сердца корректны сразу после старта и офлайн.
+        let initial_liked_album_ids =
+            crate::core::config::load_cached_liked_album_ids().unwrap_or_default();
 
         let cfg = crate::core::config::load_config();
         let lastfm_client = crate::core::config::get_lastfm_credentials(&cfg)
@@ -476,6 +508,7 @@ impl PlayerService {
             played_seconds: 0.0,
             cached_liked_tracks: disk_cached_liked,
             liked_track_ids: initial_liked_ids,
+            liked_album_ids: initial_liked_album_ids.into_iter().collect(),
             is_shuffle: false,
             repeat_mode: RepeatMode::Off,
             current_playlist_tracks: Vec::new(),
@@ -923,6 +956,8 @@ impl PlayerService {
                 self.cached_liked_tracks = None;
                 self.liked_track_ids.clear();
                 crate::core::config::clear_cached_liked_tracks();
+                self.liked_album_ids.clear();
+                crate::core::config::clear_cached_liked_album_ids();
                 if let Err(e) = crate::core::auth::delete_token() {
                     eprintln!("[WARN] Не удалось удалить сохранённый токен: {e}");
                     let _ = self.event_tx.send(PlayerEvent::AuthStateChanged {
@@ -967,6 +1002,8 @@ impl PlayerService {
                         self.cached_liked_tracks = None;
                         self.liked_track_ids.clear();
                         crate::core::config::clear_cached_liked_tracks();
+                        self.liked_album_ids.clear();
+                        crate::core::config::clear_cached_liked_album_ids();
 
                         println!(
                             "[OK] Вход выполнен: {} (Плюс: {})",
@@ -994,6 +1031,7 @@ impl PlayerService {
                         // Подтягиваем библиотеку сразу после входа, не дожидаясь перезапуска.
                         let _ = self.self_cmd_tx.send(PlayerCommand::LoadLikedTracks);
                         let _ = self.self_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+                        let _ = self.self_cmd_tx.send(PlayerCommand::LoadLikedAlbumIds);
                     }
                     Err(e) => {
                         let message = if e.is_auth_error() {
@@ -1107,6 +1145,7 @@ impl PlayerService {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
                     let auth_epoch = self.auth_epoch.clone();
                     let epoch = self.auth_epoch.load(Ordering::SeqCst);
                     tokio::spawn(async move {
@@ -1121,17 +1160,54 @@ impl PlayerService {
                                         return;
                                     }
                                     let count = albums.len();
+                                    // Полная загрузка вкладки заменяет сервисный set,
+                                    // иначе toggle мог бы слать `add` вместо `remove`
+                                    // по устаревшему состоянию (находка A1 ревью).
+                                    let ids = albums.iter().map(|a| a.id_string()).collect();
                                     let _ = event_tx.send(PlayerEvent::LikedAlbumsLoaded(albums));
                                     let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
                                         "Загружено {} сохраненных альбомов",
                                         count
                                     )));
+                                    let _ = self_cmd_tx.send(PlayerCommand::InternalLikedAlbumIdsLoaded {
+                                        ids,
+                                        epoch,
+                                    });
                                 }
                                 Err(e) => {
                                     let _ = event_tx.send(PlayerEvent::Error(format!(
                                         "Ошибка загрузки альбомов: {e}"
                                     )));
                                 }
+                            }
+                        }
+                    });
+                }
+            }
+            PlayerCommand::LoadLikedAlbumIds => {
+                // МГНОВЕННАЯ ОТДАЧА ИЗ ДИСКОВОГО/RAM КЭША (0 мс)
+                {
+                    let ids: Vec<String> = self.liked_album_ids.iter().cloned().collect();
+                    let _ = self.event_tx.send(PlayerEvent::LikedAlbumIdsLoaded(ids));
+                }
+
+                // Фоновая тихая синхронизация с сетью
+                if let Some(api) = &self.api_client {
+                    let api_clone = api.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    let auth_epoch = self.auth_epoch.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        if let Ok(status) = api_clone.get_account_status().await {
+                            let uid = status.account.uid;
+                            if let Ok(ids) = api_clone.get_liked_album_ids(uid).await {
+                                if auth_epoch.load(Ordering::SeqCst) != epoch {
+                                    return;
+                                }
+                                let _ = self_cmd_tx.send(PlayerCommand::InternalLikedAlbumIdsLoaded {
+                                    ids,
+                                    epoch,
+                                });
                             }
                         }
                     });
@@ -1435,6 +1511,58 @@ impl PlayerService {
             PlayerCommand::ToggleLikeCurrentTrack => {
                 if let Some(track) = self.current_track.clone() {
                     let _ = self.self_cmd_tx.send(PlayerCommand::ToggleLike(track));
+                }
+            }
+            PlayerCommand::ToggleAlbumLike(album) => {
+                let album_id = album.id_string();
+                let was_liked = self.liked_album_ids.contains(&album_id);
+                let new_state = !was_liked;
+
+                if new_state {
+                    self.liked_album_ids.insert(album_id.clone());
+                } else {
+                    self.liked_album_ids.remove(&album_id);
+                }
+                // Кэш сразу: сердце корректно после рестарта и офлайн.
+                let cached_ids: Vec<String> = self.liked_album_ids.iter().cloned().collect();
+                crate::core::config::save_cached_liked_album_ids(&cached_ids);
+
+                let _ = self.event_tx.send(PlayerEvent::AlbumLikeChanged {
+                    album: album.clone(),
+                    is_liked: new_state,
+                });
+
+                if let Some(api) = self.api_client.clone() {
+                    let event_tx = self.event_tx.clone();
+                    let self_cmd_tx = self.self_cmd_tx.clone();
+                    let album_id = album_id.clone();
+                    let album = album.clone();
+                    let epoch = self.auth_epoch.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let api_res = match api.get_account_status().await {
+                            Ok(status) => {
+                                let uid = status.account.uid;
+                                if new_state {
+                                    api.like_album(uid, &album_id).await
+                                } else {
+                                    api.unlike_album(uid, &album_id).await
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = api_res {
+                            // Оптимистичное состояние откатывается: ошибки синхронизации
+                            // не должны расходиться с сервером.
+                            let _ = self_cmd_tx.send(PlayerCommand::InternalAlbumLikeRollback {
+                                album,
+                                was_liked,
+                                epoch,
+                            });
+                            let _ = event_tx.send(PlayerEvent::Error(format!(
+                                "Не удалось синхронизировать сохраненный альбом: {e}"
+                            )));
+                        }
+                    });
                 }
             }
             PlayerCommand::EnqueueNext(track) => {
@@ -1787,6 +1915,38 @@ impl PlayerService {
                         "Загружено {count} треков коллекции"
                     )));
                 }
+            }
+            PlayerCommand::InternalLikedAlbumIdsLoaded { ids, epoch } => {
+                if self.auth_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                self.liked_album_ids = ids.iter().cloned().collect();
+                crate::core::config::save_cached_liked_album_ids(&ids);
+                let _ = self.event_tx.send(PlayerEvent::LikedAlbumIdsLoaded(ids));
+            }
+            PlayerCommand::InternalAlbumLikeRollback {
+                album,
+                was_liked,
+                epoch,
+            } => {
+                if self.auth_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                let album_id = album.id_string();
+                // Откат до состояния до оптимистичного флипа: если альбом был
+                // лайкнут (was_liked), возвращаем его в множество; если не был —
+                // убираем. Это то, что было на сервере, если запрос упал.
+                if was_liked {
+                    self.liked_album_ids.insert(album_id);
+                } else {
+                    self.liked_album_ids.remove(&album_id);
+                }
+                let cached_ids: Vec<String> = self.liked_album_ids.iter().cloned().collect();
+                crate::core::config::save_cached_liked_album_ids(&cached_ids);
+                let _ = self.event_tx.send(PlayerEvent::AlbumLikeChanged {
+                    album,
+                    is_liked: was_liked,
+                });
             }
             PlayerCommand::DownloadTrack(track) => {
                 let track_id = track.id_string();
@@ -2712,6 +2872,7 @@ pub fn current_iso_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::core::api::models::Track;
 
     fn make_test_track(id: u64, title: &str) -> Track {
@@ -2952,6 +3113,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- Сохранение альбомов («Мои альбомы») ------------------------------
+
+    /// Временный каталог, удаляемый при выходе из scope (включая панику).
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Сериализует тесты, которые меняют `$XDG_CONFIG_HOME`: переменная
+    /// процессная, и два теста не могут ставить её на разные каталоги одномоментно.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Переключает `$XDG_CONFIG_HOME` на временный каталог на время теста и
+    /// восстанавливает прежнее значение при освобождении: тесты не пишут в
+    /// реальный каталог приложения (`liked_album_ids.json`, `config.json`, ...).
+    /// Держит `ENV_LOCK` на всё время теста, чтобы не пересекался с другими.
+    struct IsolatedAppDir {
+        guard: std::sync::MutexGuard<'static, ()>,
+        dir: TempDir,
+        prev: Option<String>,
+    }
+
+    impl IsolatedAppDir {
+        fn new(name: &str) -> Self {
+            let guard = ENV_LOCK.lock().unwrap();
+            let dir = TempDir(std::env::temp_dir().join(format!("{name}-{}", std::process::id())));
+            let prev = std::env::var("XDG_CONFIG_HOME").ok();
+            std::env::set_var("XDG_CONFIG_HOME", &dir.0);
+            Self { guard, dir, prev }
+        }
+    }
+
+    impl Drop for IsolatedAppDir {
+        fn drop(&mut self) {
+            match self.prev.clone() {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            // каталог удалится через Drop для TempDir; `guard` освободит блокировку
+        }
+    }
+
+    fn make_test_album(id: u64) -> Album {
+        Album {
+            id: serde_json::json!(id),
+            title: Some(format!("Тестовый альбом {}", id)),
+            album_type: None,
+            version: None,
+            year: None,
+            release_date: None,
+            cover_uri: None,
+            og_image: None,
+            genre: None,
+            track_count: 0,
+            likes_count: None,
+            artists: Vec::new(),
+            volumes: Vec::new(),
+        }
+    }
+
+    /// Оптимистичный toggle без API: флип состояния + запись в диск-кэш,
+    /// без сети. Повторный клик возвращает состояние обратно.
+    #[tokio::test]
+    async fn test_toggle_album_like_optimistic_without_api() {
+        let _isolated = IsolatedAppDir::new("yamusic-album-opt");
+        let album = make_test_album(12345);
+        let album_id = album.id_string();
+
+        let (audio_tx, _) = std::sync::mpsc::channel();
+        let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(
+            None,
+            audio_tx,
+            audio_ev_rx,
+            0.5,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+
+        // Сохранить альбом → оптимистичный flip в true + запись в кэш
+        let _ = cmd_tx.send(PlayerCommand::ToggleAlbumLike(album.clone()));
+        let mut saw_add = false;
+        for _ in 0..100 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
+                if let PlayerEvent::AlbumLikeChanged { is_liked, .. } = ev {
+                    if is_liked {
+                        saw_add = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_add, "ожидалось AlbumLikeChanged (is_liked: true)");
+        let cached = crate::core::config::load_cached_liked_album_ids();
+        assert_eq!(cached, Some(vec![album_id.clone()]));
+
+        // Снять альбом → flip в false + очищение кэша
+        let _ = cmd_tx.send(PlayerCommand::ToggleAlbumLike(album.clone()));
+        let mut saw_remove = false;
+        for _ in 0..100 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
+                if let PlayerEvent::AlbumLikeChanged { is_liked, .. } = ev {
+                    if !is_liked {
+                        saw_remove = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_remove, "ожидалось AlbumLikeChanged (is_liked: false)");
+        let cached = crate::core::config::load_cached_liked_album_ids();
+        assert_eq!(cached, Some(Vec::new()));
+    }
+
+    /// Откат (`InternalAlbumLikeRollback`) возвращает состояние к значению до
+    /// оптимистичного флипа и пишет результат в кэш. Команду отправляем вручную —
+    /// она же ушла бы из фоновой задачи `ToggleAlbumLike` при ошибке API (в т.ч.
+    /// сбое `get_account_status`). Сервис создаём без API-клиента: стартовая
+    /// проверка токена при фейковом токене шлёт `InvalidateAuth` и поднимает
+    /// `auth_epoch`, что отбрасывало бы откат — в реальном приложении этот гонки
+    /// нет, т.к. клик по сердцу доступен только после успешной авторизации.
+    #[tokio::test]
+    async fn test_toggle_album_like_rollback_restores_state() {
+        let _isolated = IsolatedAppDir::new("yamusic-album-rollback");
+        let album = make_test_album(67890);
+
+        let (audio_tx, _) = std::sync::mpsc::channel();
+        let (_audio_ev_tx, audio_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut event_rx) = PlayerService::spawn(
+            None,
+            audio_tx,
+            audio_ev_rx,
+            0.5,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+
+        // Сохранить альбом (до клика не был лайкнут, was_liked=false) → в множество.
+        let _ = cmd_tx.send(PlayerCommand::ToggleAlbumLike(album.clone()));
+        let mut saw_add = false;
+        for _ in 0..100 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
+                if let PlayerEvent::AlbumLikeChanged { is_liked, .. } = ev {
+                    if is_liked {
+                        saw_add = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_add, "ожидалось AlbumLikeChanged (is_liked: true)");
+
+        // Симулируем сбой API: сервис шлёт откат с was_liked=false и текущим epoch.
+        let _ = cmd_tx.send(PlayerCommand::InternalAlbumLikeRollback {
+            album: album.clone(),
+            was_liked: false,
+            epoch: 0,
+        });
+
+        let mut saw_rollback = false;
+        for _ in 0..100 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
+                if let PlayerEvent::AlbumLikeChanged { is_liked, .. } = ev {
+                    if !is_liked {
+                        saw_rollback = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_rollback, "ожидалось откат AlbumLikeChanged (is_liked: false)");
+
+        // Множество и кэш возвращены к пустому состоянию: альбом до клика не лайкался.
+        let cached = crate::core::config::load_cached_liked_album_ids();
+        assert_eq!(cached, Some(Vec::new()));
     }
 }
 

@@ -122,6 +122,21 @@ impl YandexApiClient {
         self.get_playlist_tracks(uid, 3).await
     }
 
+    /// Получает список id сохраненных (лайкнутых) альбомов пользователя
+    /// без метаданных: лёгкий GET /users/{uid}/likes/albums,
+    /// возвращает только `id` и `timestamp` (идемпотентно, ~10 мс).
+    pub async fn get_liked_album_ids(&self, uid: u64) -> Result<Vec<String>, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/albums");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        let body: ApiResponse<Vec<LikedAlbumIdItem>> = resp.json().await?;
+        Ok(body
+            .result
+            .iter()
+            .filter_map(|it| it.get_id())
+            .map(|id| id.to_string())
+            .collect())
+    }
+
     /// Получает список сохраненных (лайкнутых) альбомов пользователя.
     /// GET /users/{uid}/likes/albums -> POST /albums (пакетная загрузка метаданных)
     pub async fn get_liked_albums(&self, uid: u64) -> Result<Vec<Album>, ApiError> {
@@ -667,6 +682,30 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].cover_url(200).as_deref(), Some("https://avatars.yandex.net/get-music-content/123/abc/200x200"));
         assert_eq!(tracks[0].albums.first().and_then(|a| a.id_u64()), Some(554433));
+    }
+
+    /// Десериализация полной обёртки `ApiResponse<Vec<LikedAlbumIdItem>>`
+    /// с смешанными числовыми и строковыми id (как в реальном API).
+    #[test]
+    fn test_liked_album_ids_deserialization() {
+        let json = r#"{
+            "invocationInfo": {"req-id": "123", "hostname": "hostname"},
+            "result": [
+                {"id": 123, "timestamp": "2023-08-11T19:17:40+00:00"},
+                {"id": "456"},
+                {"id": "789", "timestamp": "2021-01-22T20:31:01+00:00"}
+            ]
+        }"#;
+        let body: ApiResponse<Vec<LikedAlbumIdItem>> =
+            serde_json::from_str(json).expect("Failed to parse ApiResponse<Vec<LikedAlbumIdItem>>");
+        assert_eq!(body.result.len(), 3);
+        assert_eq!(body.result[0].get_id(), Some(123));
+        assert_eq!(body.result[1].get_id(), Some(456));
+        assert_eq!(body.result[2].get_id(), Some(789));
+        assert_eq!(
+            body.result[0].timestamp.as_deref(),
+            Some("2023-08-11T19:17:40+00:00")
+        );
     }
 
     #[test]

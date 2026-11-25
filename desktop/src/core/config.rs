@@ -177,6 +177,40 @@ pub fn clear_cached_liked_tracks() {
     }
 }
 
+/// Путь к файлу кэша id сохраненных альбомов (%APPDATA%\yamusic-desktop\liked_album_ids.json)
+pub fn get_liked_album_ids_cache_path() -> PathBuf {
+    crate::core::auth::get_app_dir().join("liked_album_ids.json")
+}
+
+/// Быстро загружает кэшированный список id сохраненных альбомов с диска (за 2-5 мс)
+pub fn load_cached_liked_album_ids() -> Option<Vec<String>> {
+    let path = get_liked_album_ids_cache_path();
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&content) {
+                return Some(ids);
+            }
+        }
+    }
+    None
+}
+
+/// Сохраняет актуализированный список id сохраненных альбомов в кэш на диске
+pub fn save_cached_liked_album_ids(ids: &[String]) {
+    let path = get_liked_album_ids_cache_path();
+    if let Ok(json) = serde_json::to_string(ids) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Удаляет дисковый кэш id сохраненных альбомов (например, при смене аккаунта)
+pub fn clear_cached_liked_album_ids() {
+    let path = get_liked_album_ids_cache_path();
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Санитизирует строку для использования в качестве безопасного имени файла на Windows
 pub fn sanitize_filename(name: &str) -> String {
     let forbidden = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];

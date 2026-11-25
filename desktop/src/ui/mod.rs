@@ -236,6 +236,9 @@ pub struct DesktopApp {
     liked_albums: Vec<Album>,
     is_loading_albums: bool,
     albums_loaded: bool,
+    /// Идентификаторы сохраненных альбомов (источник истины для сердец;
+    /// поле `liked` в ответах API отсутствует)
+    liked_album_ids: HashSet<String>,
 
     // Чарты и умные подборки дня
     chart_subtab: ChartSubTab,
@@ -585,9 +588,11 @@ impl DesktopApp {
     ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = start_in_tray;
-        // Запускаем фоновую синхронизацию любимых треков, пользовательских плейлистов и получение очереди
+        // Запускаем фоновую синхронизацию любимых треков, пользовательских плейлистов,
+        // id сохраненных альбомов и получение очереди
         let _ = player_cmd_tx.send(PlayerCommand::LoadLikedTracks);
         let _ = player_cmd_tx.send(PlayerCommand::LoadUserPlaylists);
+        let _ = player_cmd_tx.send(PlayerCommand::LoadLikedAlbumIds);
         let _ = player_cmd_tx.send(PlayerCommand::GetQueueState);
 
         #[cfg(target_os = "linux")]
@@ -647,6 +652,7 @@ impl DesktopApp {
             liked_albums: Vec::new(),
             is_loading_albums: false,
             albums_loaded: false,
+            liked_album_ids: HashSet::new(),
             chart_subtab: ChartSubTab::Chart,
             chart_region: "russia".to_string(),
             chart_playlist: None,
@@ -743,6 +749,7 @@ impl DesktopApp {
         self.user_playlists.clear();
         self.selected_playlist = None;
         self.liked_albums.clear();
+        self.liked_album_ids.clear();
         self.liked_artists.clear();
         self.selected_album = None;
         self.selected_artist = None;
@@ -1013,6 +1020,52 @@ impl DesktopApp {
             })
             .clicked();
         (clicked, hovered)
+    }
+
+    /// Рендерит сердце сохранения альбома в правом верхнем углу обложки.
+    /// Возвращает, было ли сердце нажато в этом кадре. Клик по сердцу НЕ должен
+    /// открывать альбом — вызывающий гасит клик карточки этим флагом
+    /// (приём из `render_track_row`: `!sub_clicked`).
+    ///
+    /// Rect сердца выделяется ДО rect обложки: `allocate_rect` продвигает
+    /// курсор компоновки за указанный rect, поэтому после обоих вызовов курсор
+    /// остаётся после обложки (как было с `allocate_exact_size`).
+    fn render_album_heart(
+        ui: &mut egui::Ui,
+        cover_rect: Rect,
+        is_liked: bool,
+        is_authenticated: bool,
+    ) -> bool {
+        let heart_rect = Rect::from_min_size(
+            cover_rect.min + Vec2::new(cover_rect.width() - 40.0, 8.0),
+            Vec2::new(32.0, 32.0),
+        );
+        if !is_authenticated {
+            // Без входа сердце не рисуем, но область обложки всё равно занимаем.
+            ui.allocate_rect(cover_rect, egui::Sense::hover());
+            return false;
+        }
+        let heart_resp = ui.allocate_rect(heart_rect, egui::Sense::hover() | egui::Sense::click());
+        ui.allocate_rect(cover_rect, egui::Sense::hover());
+        let heart_color = if is_liked {
+            Color32::from_rgb(255, 65, 95)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+        };
+        ui.painter().text(
+            heart_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "♥",
+            FontId::proportional(18.0),
+            heart_color,
+        );
+        heart_resp
+            .on_hover_text(if is_liked {
+                "Удалить альбом из сохранённых"
+            } else {
+                "Сохранить альбом в «Мои альбомы»"
+            })
+            .clicked()
     }
 
     /// Рендерит фирменный значок скачанного трека: зелёная стрелка вниз с горизонтальной черточкой (как в Spotify / YM)
@@ -2243,6 +2296,8 @@ impl eframe::App for DesktopApp {
                 PlayerEvent::LikedTracksLoaded(_)
                 | PlayerEvent::UserPlaylistsLoaded(_)
                 | PlayerEvent::LikedAlbumsLoaded(_)
+                | PlayerEvent::LikedAlbumIdsLoaded(_)
+                | PlayerEvent::AlbumLikeChanged { .. }
                 | PlayerEvent::LikedArtistsLoaded(_)
                 | PlayerEvent::PlaylistCreated(_)
                 | PlayerEvent::TrackAddedToPlaylist { .. }
@@ -2399,8 +2454,34 @@ impl eframe::App for DesktopApp {
                 }
                 PlayerEvent::LikedAlbumsLoaded(albums) => {
                     self.liked_albums = albums;
+                    self.liked_album_ids = self.liked_albums.iter().map(|a| a.id_string()).collect();
                     self.is_loading_albums = false;
                     self.albums_loaded = true;
+                }
+                PlayerEvent::LikedAlbumIdsLoaded(ids) => {
+                    self.liked_album_ids = ids.into_iter().collect();
+                }
+                PlayerEvent::AlbumLikeChanged { album, is_liked } => {
+                    let album_id = album.id_string();
+                    if is_liked {
+                        self.liked_album_ids.insert(album_id.clone());
+                        // Только если вкладка «Мои альбомы» уже загружена: иначе не
+                        // трогать список (перезагрузка вкладки подтянет актуальный набор).
+                        // Проверка дубликата обязательна: иначе счётчик «(N альбомов)»
+                        // и сетка получат лишние элементы.
+                        if self.albums_loaded
+                            && !self.liked_albums.iter().any(|a| a.id_string() == album_id)
+                        {
+                            self.liked_albums.push(album);
+                        }
+                        self.status_text = "Альбом сохранён".to_string();
+                    } else {
+                        self.liked_album_ids.remove(&album_id);
+                        if self.albums_loaded {
+                            self.liked_albums.retain(|a| a.id_string() != album_id);
+                        }
+                        self.status_text = "Альбом удалён из сохранённых".to_string();
+                    }
                 }
                 PlayerEvent::PlaylistDetailsLoaded { playlist, tracks } => {
                     self.selected_playlist = Some((playlist, tracks));
@@ -4378,6 +4459,7 @@ impl eframe::App for DesktopApp {
                                 let mut open_art_id = None;
                                 let mut play_track_idx = None;
                                 let mut toggle_like_track = None;
+                                let mut toggle_album_like = None;
 
                                 let scroll_out = egui::ScrollArea::vertical()
                                     .id_salt("search_scroll")
@@ -4516,11 +4598,13 @@ impl eframe::App for DesktopApp {
                                                         ui.push_id(("search_alb", idx, alb.id_u64()), |ui| {
                                                             let card_w = 150.0;
                                                             let card_h = 200.0;
+                                                            let is_liked = self.liked_album_ids.contains(&alb.id_string());
                                                             let card_frame = egui::Frame::none()
                                                                 .fill(Color32::from_rgb(22, 24, 31))
                                                                 .rounding(Rounding::same(10.0))
                                                                 .inner_margin(egui::Margin::same(10.0));
 
+                                                            let mut heart_clicked = false;
                                                             let card_resp = card_frame.show(ui, |ui| {
                                                                 ui.set_width(card_w);
                                                                 ui.set_min_height(card_h);
@@ -4548,7 +4632,12 @@ impl eframe::App for DesktopApp {
                                                                             Color32::from_rgb(255, 204, 0),
                                                                         );
                                                                     }
-                                                                    ui.allocate_exact_size(Vec2::new(130.0, 130.0), egui::Sense::hover());
+                                                                    heart_clicked = Self::render_album_heart(
+                                                                        ui,
+                                                                        cov_rect,
+                                                                        is_liked,
+                                                                        self.is_authenticated,
+                                                                    );
 
                                                                     ui.add_space(6.0);
                                                                     ui.add(
@@ -4572,13 +4661,16 @@ impl eframe::App for DesktopApp {
                                                             });
 
                                                             let click_resp = card_resp.response.interact(egui::Sense::click());
-                                                            if click_resp.hovered() {
+                                                            if click_resp.hovered() && !heart_clicked {
                                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                             }
-                                                            if click_resp.clicked() {
+                                                            if click_resp.clicked() && !heart_clicked {
                                                                 if let Some(id) = alb.id_u64() {
                                                                     open_alb_id = Some(id);
                                                                 }
+                                                            }
+                                                            if heart_clicked {
+                                                                toggle_album_like = Some(alb.clone());
                                                             }
                                                         });
                                                     }
@@ -4590,6 +4682,9 @@ impl eframe::App for DesktopApp {
 
                                 if let Some(t) = toggle_like_track {
                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                }
+                                if let Some(alb) = toggle_album_like {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleAlbumLike(alb));
                                 }
                                 if let Some(alb_id) = open_alb_id {
                                     self.open_album(alb_id);
@@ -5277,6 +5372,7 @@ impl eframe::App for DesktopApp {
                                         );
                                     } else {
                                         let mut open_alb_id = None;
+                                        let mut toggle_album_like = None;
 
                                         let scroll_out = egui::ScrollArea::vertical()
                                             .id_salt("liked_albums_scroll")
@@ -5292,88 +5388,100 @@ impl eframe::App for DesktopApp {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
 
-                                                        for alb in chunk {
-                                                            let card_h = 245.0;
+                                                        for (idx, alb) in chunk.iter().enumerate() {
+                                                            ui.push_id(("liked_alb", idx, alb.id_u64()), |ui| {
+                                                                let card_h = 245.0;
+                                                                let is_liked = self.liked_album_ids.contains(&alb.id_string());
+                                                                let mut heart_clicked = false;
 
-                                                            let frame = egui::Frame::none()
-                                                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
-                                                                .rounding(Rounding::same(8.0))
-                                                                .inner_margin(egui::Margin::same(10.0));
+                                                                let frame = egui::Frame::none()
+                                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                                    .rounding(Rounding::same(8.0))
+                                                                    .inner_margin(egui::Margin::same(10.0));
 
-                                                            let card_resp = frame.show(ui, |ui| {
-                                                                ui.set_width(card_w);
-                                                                ui.set_height(card_h);
-                                                                ui.vertical(|ui| {
-                                                                    // Обложка альбома (150x150)
-                                                                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
-                                                                    let mut rendered_cover = false;
-                                                                    if let Some(c_url) = alb.cover_url(200) {
-                                                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
-                                                                            ui.painter().image(
-                                                                                tex.id(),
-                                                                                cover_rect,
-                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                                                                Color32::WHITE,
-                                                                            );
-                                                                            rendered_cover = true;
+                                                                let card_resp = frame.show(ui, |ui| {
+                                                                    ui.set_width(card_w);
+                                                                    ui.set_height(card_h);
+                                                                    ui.vertical(|ui| {
+                                                                        // Обложка альбома (150x150)
+                                                                        let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
+                                                                        let mut rendered_cover = false;
+                                                                        if let Some(c_url) = alb.cover_url(200) {
+                                                                            if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                                ui.painter().image(
+                                                                                    tex.id(),
+                                                                                    cover_rect,
+                                                                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                    Color32::WHITE,
+                                                                                );
+                                                                                rendered_cover = true;
+                                                                            }
                                                                         }
-                                                                    }
-                                                                    if !rendered_cover {
-                                                                        ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
-                                                                        ui.painter().text(
-                                                                            cover_rect.center(),
-                                                                            egui::Align2::CENTER_CENTER,
-                                                                            "💿",
-                                                                            FontId::proportional(40.0),
-                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        if !rendered_cover {
+                                                                            ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                                                            ui.painter().text(
+                                                                                cover_rect.center(),
+                                                                                egui::Align2::CENTER_CENTER,
+                                                                                "💿",
+                                                                                FontId::proportional(40.0),
+                                                                                Color32::from_rgb(255, 204, 0),
+                                                                            );
+                                                                        }
+                                                                        heart_clicked = Self::render_album_heart(
+                                                                            ui,
+                                                                            cover_rect,
+                                                                            is_liked,
+                                                                            self.is_authenticated,
                                                                         );
-                                                                    }
-                                                                    ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
 
-                                                                    ui.add_space(8.0);
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(alb.title_or_default())
-                                                                                .font(FontId::proportional(14.0))
-                                                                                .color(Color32::WHITE)
-                                                                                .strong(),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-
-                                                                    let artist_text = alb.artist_names();
-                                                                    if !artist_text.is_empty() {
+                                                                        ui.add_space(8.0);
                                                                         ui.add(
                                                                             egui::Label::new(
-                                                                                egui::RichText::new(&artist_text)
-                                                                                    .font(FontId::proportional(12.0))
-                                                                                    .color(Color32::from_rgb(170, 175, 190)),
+                                                                                egui::RichText::new(alb.title_or_default())
+                                                                                    .font(FontId::proportional(14.0))
+                                                                                    .color(Color32::WHITE)
+                                                                                    .strong(),
                                                                             )
                                                                             .truncate(),
                                                                         );
-                                                                    }
 
-                                                                    let meta_text = match (alb.year, alb.track_count) {
-                                                                        (Some(y), count) if count > 0 => format!("{y}  •  {count} треков"),
-                                                                        (Some(y), _) => format!("{y}"),
-                                                                        (None, count) if count > 0 => format!("{count} треков"),
-                                                                        _ => String::new(),
-                                                                    };
-                                                                    if !meta_text.is_empty() {
-                                                                        ui.label(
-                                                                            egui::RichText::new(meta_text)
-                                                                                .font(FontId::proportional(11.0))
-                                                                                .color(Color32::from_rgb(130, 135, 150)),
-                                                                        );
-                                                                    }
-                                                                });
+                                                                        let artist_text = alb.artist_names();
+                                                                        if !artist_text.is_empty() {
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    egui::RichText::new(&artist_text)
+                                                                                        .font(FontId::proportional(12.0))
+                                                                                        .color(Color32::from_rgb(170, 175, 190)),
+                                                                                )
+                                                                                .truncate(),
+                                                                            );
+                                                                        }
+
+                                                                        let meta_text = match (alb.year, alb.track_count) {
+                                                                            (Some(y), count) if count > 0 => format!("{y}  •  {count} треков"),
+                                                                            (Some(y), _) => format!("{y}"),
+                                                                            (None, count) if count > 0 => format!("{count} треков"),
+                                                                            _ => String::new(),
+                                                                        };
+                                                                        if !meta_text.is_empty() {
+                                                                            ui.label(
+                                                                                egui::RichText::new(meta_text)
+                                                                                    .font(FontId::proportional(11.0))
+                                                                                    .color(Color32::from_rgb(130, 135, 150)),
+                                                                            );
+                                                                        }
+                                                            });
                                                             });
 
-                                                            if card_resp.response.interact(egui::Sense::click()).clicked() {
-                                                                if let Some(id) = alb.id_u64() {
-                                                                    open_alb_id = Some(id);
+                                                                if card_resp.response.interact(egui::Sense::click()).clicked() && !heart_clicked {
+                                                                    if let Some(id) = alb.id_u64() {
+                                                                        open_alb_id = Some(id);
+                                                                    }
                                                                 }
-                                                            }
+                                                                if heart_clicked {
+                                                                    toggle_album_like = Some(alb.clone());
+                                                                }
+                                                            });
                                                         }
                                                     });
                                                     ui.add_space(spacing);
@@ -5383,6 +5491,9 @@ impl eframe::App for DesktopApp {
                                             });
                                         self.content_scroll_id = Some(scroll_out.id);
 
+                                        if let Some(alb) = toggle_album_like {
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::ToggleAlbumLike(alb));
+                                        }
                                         if let Some(id) = open_alb_id {
                                             self.open_album(id);
                                         }
@@ -5599,6 +5710,7 @@ impl eframe::App for DesktopApp {
                                 });
                             } else if let Some((album, tracks)) = self.selected_album.clone() {
                                 let mut go_to_artist = None;
+                                let mut toggle_album_like = false;
 
                                 ui.horizontal(|ui| {
                                     let alb_cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(120.0, 120.0));
@@ -5694,11 +5806,50 @@ impl eframe::App for DesktopApp {
                                                 start_index: 0,
                                             });
                                         }
+
+                                        // Сохранение альбома в «Мои альбомы» (скрыта без входа)
+                                        if self.is_authenticated {
+                                            let is_liked = self.liked_album_ids.contains(&album.id_string());
+                                            let save_btn = egui::Button::new(
+                                                egui::RichText::new(if is_liked {
+                                                    "♥ В альбомах"
+                                                } else {
+                                                    "♥ Сохранить"
+                                                })
+                                                .font(FontId::proportional(14.0))
+                                                .color(if is_liked {
+                                                    Color32::from_rgb(255, 65, 95)
+                                                } else {
+                                                    Color32::from_rgb(140, 145, 160)
+                                                }),
+                                            )
+                                            .fill(if is_liked {
+                                                Color32::from_rgba_unmultiplied(255, 65, 95, 20)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                                            })
+                                            .rounding(Rounding::same(16.0))
+                                            .min_size(Vec2::new(170.0, 34.0));
+
+                                            if ui.add(save_btn)
+                                                .on_hover_text(if is_liked {
+                                                    "Удалить альбом из сохранённых"
+                                                } else {
+                                                    "Сохранить альбом в «Мои альбомы»"
+                                                })
+                                                .clicked()
+                                            {
+                                                toggle_album_like = true;
+                                            }
+                                        }
                                     });
                                 });
 
                                 if let Some(art_id) = go_to_artist {
                                     self.open_artist(art_id);
+                                }
+                                if toggle_album_like {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleAlbumLike(album.clone()));
                                 }
 
                                 ui.add_space(16.0);
@@ -5984,6 +6135,7 @@ impl eframe::App for DesktopApp {
                                 let mut open_co_artist_id = None;
                                 let mut pop_play_idx = None;
                                 let mut pop_toggle_like = None;
+                                let mut toggle_album_like = None;
 
                                 if self.artist_show_all_tracks {
                                     // Полный виртуализированный список всех треков исполнителя
@@ -6101,68 +6253,80 @@ impl eframe::App for DesktopApp {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
 
-                                                    for alb in info.albums.iter().chain(info.also_albums.iter()) {
-                                                        let card_w = 160.0;
-                                                        let card_h = 215.0;
+                                                    for (idx, alb) in info.albums.iter().chain(info.also_albums.iter()).enumerate() {
+                                                        ui.push_id(("artist_alb", idx, alb.id_u64()), |ui| {
+                                                            let card_w = 160.0;
+                                                            let card_h = 215.0;
+                                                            let is_liked = self.liked_album_ids.contains(&alb.id_string());
+                                                            let mut heart_clicked = false;
 
-                                                        let frame = egui::Frame::none()
-                                                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
-                                                            .rounding(Rounding::same(8.0))
-                                                            .inner_margin(egui::Margin::same(10.0));
+                                                            let frame = egui::Frame::none()
+                                                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                                                                .rounding(Rounding::same(8.0))
+                                                                .inner_margin(egui::Margin::same(10.0));
 
-                                                        let card_resp = frame.show(ui, |ui| {
-                                                            ui.set_width(card_w);
-                                                            ui.set_height(card_h);
-                                                            ui.vertical(|ui| {
-                                                                let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(140.0, 140.0));
-                                                                let mut rendered_cover = false;
-                                                                if let Some(c_url) = alb.cover_url(200) {
-                                                                    if let Some(tex) = self.image_cache.get_or_load(&c_url) {
-                                                                        ui.painter().image(
-                                                                            tex.id(),
-                                                                            cover_rect,
-                                                                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                                                            Color32::WHITE,
-                                                                        );
-                                                                        rendered_cover = true;
+                                                            let card_resp = frame.show(ui, |ui| {
+                                                                ui.set_width(card_w);
+                                                                ui.set_height(card_h);
+                                                                ui.vertical(|ui| {
+                                                                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(140.0, 140.0));
+                                                                    let mut rendered_cover = false;
+                                                                    if let Some(c_url) = alb.cover_url(200) {
+                                                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                                                            ui.painter().image(
+                                                                                tex.id(),
+                                                                                cover_rect,
+                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                                Color32::WHITE,
+                                                                            );
+                                                                            rendered_cover = true;
+                                                                        }
                                                                     }
-                                                                }
-                                                                if !rendered_cover {
-                                                                    ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
-                                                                    ui.painter().text(
-                                                                        cover_rect.center(),
-                                                                        egui::Align2::CENTER_CENTER,
-                                                                        "💿",
-                                                                        FontId::proportional(36.0),
-                                                                        Color32::from_rgb(255, 204, 0),
+                                                                    if !rendered_cover {
+                                                                        ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                                                        ui.painter().text(
+                                                                            cover_rect.center(),
+                                                                            egui::Align2::CENTER_CENTER,
+                                                                            "💿",
+                                                                            FontId::proportional(36.0),
+                                                                            Color32::from_rgb(255, 204, 0),
+                                                                        );
+                                                                    }
+                                                                    heart_clicked = Self::render_album_heart(
+                                                                        ui,
+                                                                        cover_rect,
+                                                                        is_liked,
+                                                                        self.is_authenticated,
                                                                     );
-                                                                }
-                                                                ui.allocate_exact_size(Vec2::new(140.0, 140.0), egui::Sense::hover());
 
-                                                                ui.add_space(8.0);
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(alb.title_or_default())
-                                                                            .font(FontId::proportional(13.5))
-                                                                            .color(Color32::WHITE)
-                                                                            .strong(),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                                let year_text = alb.year.map(|y| y.to_string()).unwrap_or_else(|| "Альбом".to_string());
-                                                                ui.label(
-                                                                    egui::RichText::new(format!("{} • {} тр.", year_text, alb.track_count))
-                                                                        .font(FontId::proportional(11.5))
-                                                                        .color(Color32::from_rgb(140, 145, 160)),
-                                                                );
-                                                            });
+                                                                    ui.add_space(8.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(alb.title_or_default())
+                                                                                .font(FontId::proportional(13.5))
+                                                                                .color(Color32::WHITE)
+                                                                                .strong(),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    let year_text = alb.year.map(|y| y.to_string()).unwrap_or_else(|| "Альбом".to_string());
+                                                                    ui.label(
+                                                                        egui::RichText::new(format!("{} • {} тр.", year_text, alb.track_count))
+                                                                            .font(FontId::proportional(11.5))
+                                                                            .color(Color32::from_rgb(140, 145, 160)),
+                                                                    );
+                                                        });
                                                         });
 
-                                                        if card_resp.response.interact(egui::Sense::click()).clicked() {
-                                                            if let Some(id) = alb.id_u64() {
-                                                                open_alb_id = Some(id);
+                                                            if card_resp.response.interact(egui::Sense::click()).clicked() && !heart_clicked {
+                                                                if let Some(id) = alb.id_u64() {
+                                                                    open_alb_id = Some(id);
+                                                                }
                                                             }
-                                                        }
+                                                            if heart_clicked {
+                                                                toggle_album_like = Some(alb.clone());
+                                                            }
+                                                        });
                                                     }
                                                 });
                                             }
@@ -6179,6 +6343,9 @@ impl eframe::App for DesktopApp {
 
                                 if let Some(t) = pop_toggle_like {
                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(t));
+                                }
+                                if let Some(alb) = toggle_album_like {
+                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleAlbumLike(alb));
                                 }
                                 if let Some(alb_id) = open_alb_id {
                                     self.open_album(alb_id);
