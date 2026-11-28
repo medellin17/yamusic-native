@@ -577,6 +577,20 @@ fn is_current_process_foreground() -> bool {
     }
 }
 
+/// Релизы из `brief-info.lastReleases`, которых ещё нет в дискографии (`albums` + `alsoAlbums`).
+/// Порядок `lastReleases` сохраняется; дубли отсекаются и внутри `lastReleases`.
+/// Чистая функция без `self`/`egui` — покрывается unit-тестами.
+fn compute_new_releases<'a>(
+    discography: &[&'a Album],
+    last_releases: &'a [Album],
+) -> Vec<&'a Album> {
+    let mut seen: HashSet<String> = discography.iter().map(|a| a.id_string()).collect();
+    last_releases
+        .iter()
+        .filter(|a| seen.insert(a.id_string()))
+        .collect()
+}
+
 impl DesktopApp {
     pub fn new(
         player_cmd_tx: UnboundedSender<PlayerCommand>,
@@ -1030,6 +1044,108 @@ impl DesktopApp {
     fn begin_album_card_click(ui: &mut egui::Ui, size: Vec2, id_salt: &str) -> egui::Response {
         let rect = Rect::from_min_size(ui.cursor().min, size);
         ui.interact(rect, ui.id().with(id_salt), egui::Sense::click())
+    }
+
+    /// Рендерит сетку карточек альбомов. Возвращает `(open_album_id, toggle_like)`:
+    /// id альбома, по которому кликнули (не по сердцу), и альбом с нажатым сердцем.
+    /// Принимает срез ссылок, чтобы не клонировать `Album` каждый кадр (immediate-mode).
+    /// `id_salt` обязан быть уникальным для каждой сетки, иначе egui склеит клики
+    /// карточек с одинаковым (idx, album_id) между блоками.
+    fn render_album_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        albums: &[&Album],
+        id_salt: &str,
+    ) -> (Option<u64>, Option<Album>) {
+        let mut open_alb_id = None;
+        let mut toggle_album_like = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+
+            for (idx, alb) in albums.iter().enumerate() {
+                ui.push_id((id_salt, idx, alb.id_u64()), |ui| {
+                    let card_w = 160.0;
+                    let card_h = 215.0;
+                    let is_liked = self.liked_album_ids.contains(&alb.id_string());
+                    let mut heart_clicked = false;
+                    let card_resp = Self::begin_album_card_click(
+                        ui,
+                        Vec2::new(card_w + 20.0, card_h + 20.0),
+                        "album_card_click",
+                    );
+
+                    let frame = egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0));
+
+                    let _frame = frame.show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.set_height(card_h);
+                        ui.vertical(|ui| {
+                            let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(140.0, 140.0));
+                            let mut rendered_cover = false;
+                            if let Some(c_url) = alb.cover_url(200) {
+                                if let Some(tex) = self.image_cache.get_or_load(&c_url) {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        cover_rect,
+                                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    rendered_cover = true;
+                                }
+                            }
+                            if !rendered_cover {
+                                ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                ui.painter().text(
+                                    cover_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "💿",
+                                    FontId::proportional(36.0),
+                                    Color32::from_rgb(255, 204, 0),
+                                );
+                            }
+                            heart_clicked = Self::render_album_heart(
+                                ui,
+                                cover_rect,
+                                is_liked,
+                                self.is_authenticated,
+                            );
+
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(alb.title_or_default())
+                                        .font(FontId::proportional(13.5))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            let year_text = alb.year.map(|y| y.to_string()).unwrap_or_else(|| "Альбом".to_string());
+                            ui.label(
+                                egui::RichText::new(format!("{} • {} тр.", year_text, alb.track_count))
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgb(140, 145, 160)),
+                            );
+                        });
+                    });
+
+                    if card_resp.clicked() && !heart_clicked {
+                        if let Some(id) = alb.id_u64() {
+                            open_alb_id = Some(id);
+                        }
+                    }
+                    if heart_clicked {
+                        toggle_album_like = Some((*alb).clone());
+                    }
+                });
+            }
+        });
+
+        (open_alb_id, toggle_album_like)
     }
 
     /// Рендерит сердце сохранения альбома в правом верхнем углу обложки.
@@ -6267,7 +6383,40 @@ impl eframe::App for DesktopApp {
                                                 ui.add_space(20.0);
                                             }
 
-                                            // 2. Альбомы (Дискография)
+                                            // Дискография = albums + alsoAlbums. Собирается один раз: используется и блоком
+                                            // «Новые релизы» (дедуп), и сеткой ниже.
+                                            let discography: Vec<&Album> = info
+                                                .albums
+                                                .iter()
+                                                .chain(info.also_albums.iter())
+                                                .collect();
+
+                                            // 2. Новые релизы (brief-info.lastReleases) — релизы, которые API уже отдаёт,
+                                            //    но которые ещё не попали в albums/alsoAlbums.
+                                            let new_releases = compute_new_releases(&discography, &info.last_releases);
+                                            if !new_releases.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Новые релизы")
+                                                        .font(FontId::proportional(18.0))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                );
+                                                ui.add_space(10.0);
+
+                                                let (oa, tl) = self.render_album_grid(ui, &new_releases, "artist_new_rel");
+                                                if oa.is_some() {
+                                                    open_alb_id = oa;
+                                                }
+                                                if tl.is_some() {
+                                                    toggle_album_like = tl;
+                                                }
+
+                                                ui.add_space(20.0);
+                                            }
+
+                                            // 3. Альбомы (Дискография)
+                                            // Guard прежний: сетка показывается при непустом `albums`,
+                                            // `alsoAlbums` (сборники) — дополнение к ней.
                                             if !info.albums.is_empty() {
                                                 ui.label(
                                                     egui::RichText::new("Альбомы и синглы")
@@ -6277,90 +6426,13 @@ impl eframe::App for DesktopApp {
                                                 );
                                                 ui.add_space(10.0);
 
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
-
-                                                    for (idx, alb) in info.albums.iter().chain(info.also_albums.iter()).enumerate() {
-                                                        ui.push_id(("artist_alb", idx, alb.id_u64()), |ui| {
-                                                            let card_w = 160.0;
-                                                            let card_h = 215.0;
-                                                            let is_liked = self.liked_album_ids.contains(&alb.id_string());
-                                                            let mut heart_clicked = false;
-                                                            let card_resp = Self::begin_album_card_click(
-                                                                ui,
-                                                                Vec2::new(card_w + 20.0, card_h + 20.0),
-                                                                "album_card_click",
-                                                            );
-
-                                                            let frame = egui::Frame::none()
-                                                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
-                                                                .rounding(Rounding::same(8.0))
-                                                                .inner_margin(egui::Margin::same(10.0));
-
-                                                            let _frame = frame.show(ui, |ui| {
-                                                                ui.set_width(card_w);
-                                                                ui.set_height(card_h);
-                                                                ui.vertical(|ui| {
-                                                                    let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(140.0, 140.0));
-                                                                    let mut rendered_cover = false;
-                                                                    if let Some(c_url) = alb.cover_url(200) {
-                                                                        if let Some(tex) = self.image_cache.get_or_load(&c_url) {
-                                                                            ui.painter().image(
-                                                                                tex.id(),
-                                                                                cover_rect,
-                                                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                                                                Color32::WHITE,
-                                                                            );
-                                                                            rendered_cover = true;
-                                                                        }
-                                                                    }
-                                                                    if !rendered_cover {
-                                                                        ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
-                                                                        ui.painter().text(
-                                                                            cover_rect.center(),
-                                                                            egui::Align2::CENTER_CENTER,
-                                                                            "💿",
-                                                                            FontId::proportional(36.0),
-                                                                            Color32::from_rgb(255, 204, 0),
-                                                                        );
-                                                                    }
-                                                                    heart_clicked = Self::render_album_heart(
-                                                                        ui,
-                                                                        cover_rect,
-                                                                        is_liked,
-                                                                        self.is_authenticated,
-                                                                    );
-
-                                                                    ui.add_space(8.0);
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(alb.title_or_default())
-                                                                                .font(FontId::proportional(13.5))
-                                                                                .color(Color32::WHITE)
-                                                                                .strong(),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                    let year_text = alb.year.map(|y| y.to_string()).unwrap_or_else(|| "Альбом".to_string());
-                                                                    ui.label(
-                                                                        egui::RichText::new(format!("{} • {} тр.", year_text, alb.track_count))
-                                                                            .font(FontId::proportional(11.5))
-                                                                            .color(Color32::from_rgb(140, 145, 160)),
-                                                                    );
-                                                        });
-                                                        });
-
-                                                            if card_resp.clicked() && !heart_clicked {
-                                                                if let Some(id) = alb.id_u64() {
-                                                                    open_alb_id = Some(id);
-                                                                }
-                                                            }
-                                                            if heart_clicked {
-                                                                toggle_album_like = Some(alb.clone());
-                                                            }
-                                                        });
-                                                    }
-                                                });
+                                                let (oa, tl) = self.render_album_grid(ui, &discography, "artist_alb");
+                                                if oa.is_some() {
+                                                    open_alb_id = oa;
+                                                }
+                                                if tl.is_some() {
+                                                    toggle_album_like = tl;
+                                                }
                                             }
                                         });
                                     self.content_scroll_id = Some(scroll_out.id);
@@ -8646,6 +8718,57 @@ mod tests {
         card_pass.run(&ctx, body_pos, Some(false));
         assert!(!card_pass.heart_clicked.get(), "клик мимо сердца не должен его активировать");
         assert!(card_pass.card_clicked.get(), "клик по телу карточки должен её открывать");
+    }
+
+    fn album(id: u64) -> Album {
+        serde_json::from_value(serde_json::json!({ "id": id }))
+            .expect("Album должен десериализоваться из одного id")
+    }
+
+    #[test]
+    fn compute_new_releases_keeps_only_absent_and_dedupes() {
+        // (а) есть в lastReleases, нет в дискографии -> попадает;
+        // (б) есть в обоих -> отсекается;
+        // (в) дубль внутри lastReleases -> один раз.
+        let d1 = album(1);
+        let d2 = album(2);
+        let discography = vec![&d1, &d2];
+        let last = vec![album(1), album(3), album(3), album(4)];
+
+        let ids: Vec<String> = compute_new_releases(&discography, &last)
+            .iter()
+            .map(|a| a.id_string())
+            .collect();
+        assert_eq!(ids, vec!["3", "4"], "только отсутствующие в дискографии, без дублей");
+    }
+
+    #[test]
+    fn compute_new_releases_all_present_is_empty() {
+        // Регресс: если всё из lastReleases уже в дискографии — блок пуст (BENZIN-кейс).
+        let d1 = album(1);
+        let d2 = album(2);
+        let discography = vec![&d1, &d2];
+        let last = vec![album(1), album(2)];
+        assert!(compute_new_releases(&discography, &last).is_empty());
+    }
+
+    #[test]
+    fn compute_new_releases_empty_last_is_empty() {
+        let d1 = album(1);
+        let discography = vec![&d1];
+        let last: Vec<Album> = Vec::new();
+        assert!(compute_new_releases(&discography, &last).is_empty());
+    }
+
+    #[test]
+    fn compute_new_releases_keeps_last_order() {
+        let discography: Vec<&Album> = Vec::new();
+        let last = vec![album(7), album(5), album(6)];
+        let ids: Vec<String> = compute_new_releases(&discography, &last)
+            .iter()
+            .map(|a| a.id_string())
+            .collect();
+        assert_eq!(ids, vec!["7", "5", "6"], "порядок lastReleases сохраняется");
     }
 }
 

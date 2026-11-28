@@ -146,7 +146,8 @@
 
 2. **Профиль и дискография исполнителя:**
    - Эндпоинт: `GET https://api.music.yandex.net/artists/{artist_id}/brief-info`
-   - Ответ: Объект `ArtistBriefInfo` с профилем артиста (`artist`), топ-треками (`popularTracks: Vec<Track>`), дискографией альбомов и синглов (`albums: Vec<Album>`), сборниками (`alsoAlbums`) и похожими исполнителями (`similarArtists`).
+   - Ответ: Объект `ArtistBriefInfo` с профилем артиста (`artist`), топ-треками (`popularTracks: Vec<Track>`), дискографией альбомов и синглов (`albums: Vec<Album>`), сборниками (`alsoAlbums`), последними релизами (`lastReleases: Vec<Album>`) и похожими исполнителями (`similarArtists`).
+   - Особенность: `albums` обновляется с задержкой после публикации; только что вышедший релиз может уже присутствовать в `lastReleases`, но ещё отсутствовать в `albums`/`alsoAlbums`. `lastReleases` заполняется спорадически (у части артистов пустой).
 
 3. **Полный каталог треков исполнителя:**
    - Эндпоинт: `GET https://api.music.yandex.net/artists/{artist_id}/tracks?page=0&page-size=150`

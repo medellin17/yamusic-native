@@ -1175,4 +1175,23 @@ mod tests {
         let t4: Track = serde_json::from_str(json_clean).unwrap();
         assert!(!t4.is_explicit());
     }
+
+    #[test]
+    fn test_artist_brief_info_last_releases_deserialization() {
+        let json = r#"{
+            "lastReleases": [
+                {"id": 45190511, "title": "GTA VI", "type": "single"},
+                {"id": "44144289", "title": "BENZIN"}
+            ]
+        }"#;
+        let info: ArtistBriefInfo = serde_json::from_str(json).expect("ArtistBriefInfo");
+        assert_eq!(info.last_releases.len(), 2);
+        // id_string нормализует и Number, и String.
+        assert_eq!(info.last_releases[0].id_string(), "45190511");
+        assert_eq!(info.last_releases[1].id_string(), "44144289");
+
+        // Отсутствующее поле не ломает десериализацию (#[serde(default)]).
+        let empty: ArtistBriefInfo = serde_json::from_str("{}").expect("empty brief-info");
+        assert!(empty.last_releases.is_empty());
+    }
 }
