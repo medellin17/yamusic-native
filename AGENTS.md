@@ -21,6 +21,7 @@
 - `desktop/src/core/smtc/` — аппаратные медиаконтролы (Windows SMTC / Linux MPRIS через D-Bus)
 - `desktop/src/core/scrobbler/` — интеграция с Last.fm API (Web Auth 2.0, локальный callback-сервер на 127.0.0.1:40123, Now Playing, скробблинг, офлайн-буфер)
 - `desktop/src/core/config.rs` — персистентная конфигурация (`config.json`)
+- `desktop/src/core/alloc.rs` — память на Linux: `mallopt(M_ARENA_MAX)` и периодический `malloc_trim(0)` в фоновом потоке (инварианты — `SYSTEM_INVARIANTS.md` §31)
 - `desktop/src/ui/` — гибридный GUI на `eframe`: полноценное окно плеера (`WindowMode::Full`) + бесшовный режим прозрачного Always-On-Top мини-плеера (`WindowMode::Hud`, кнопка `🗗 HUD` / `F11`), асинхронный `ImageCache`
 - `hud/src/` — автономный WinRT SMTC оверлей под Windows для управления внешними плеерами
 - `.context/` — локальные отчёты ревью и верификации (gitignored; в репозиторий не входят)

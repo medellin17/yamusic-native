@@ -423,3 +423,9 @@
 
 
 
+## 31. Память на Linux: арены glibc и возврат страниц ОС
+
+- **Правило:** `core::alloc::tune_arenas()` вызывается в `main()` **строго до** `tokio::runtime::Builder::build()`, `spawn_periodic_trim()` — рядом с ним; оба только под `#[cfg(target_os = "linux")]`.
+- **Почему:** `#[tokio::main]` поднимает воркеры по числу ядер раньше нашего кода, каждый заводит свою арену (до `8 × nproc`, окно 64 МиБ), и `mallopt(M_ARENA_MAX, 4)` уже созданные арены не схлопывает. `malloc_trim` glibc сама не вызывает: освобождённые внутри арен страницы не возвращаются ОС, RSS залипает на пике.
+- **Проверка:** `sudo gdb -p <pid> -batch -ex 'set $f=(void*)fopen("/tmp/mi.xml","w")' -ex 'call (int)malloc_info(0,$f)' -ex 'call (int)fclose($f)'` → в файле 4 `<heap>` (до правки было 12); поток `malloc-trim` виден в `/proc/<pid>/task/*/comm`. Замер на живом процессе: `malloc_trim(0)` вернул ОС 145 МБ.
+- **Границы:** ~70 МБ RSS на драйвер NVIDIA/`libLLVM` — не наш мусор, в бюджет не входит; на Windows `Memory` = private working set, цифры с Linux-RSS не сравнимы. `ImageCache` (без вытеснения) и `track_cache` (до 6 целых треков) этой правкой не ограничены — см. `knowledge/bugs.md`.

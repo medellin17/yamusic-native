@@ -22,8 +22,22 @@ fn attach_console() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Строго до создания рантайма: `#[tokio::main]` поднимает воркеры по числу
+    // ядер, каждый успевает завести свою арену, и `mallopt` их уже не схлопнет.
+    #[cfg(target_os = "linux")]
+    {
+        crate::core::alloc::tune_arenas();
+        crate::core::alloc::spawn_periodic_trim();
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "shell32")]

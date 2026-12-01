@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod alloc;
 pub mod api;
 pub mod auth;
 pub mod audio;
