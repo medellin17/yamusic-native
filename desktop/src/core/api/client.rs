@@ -6,7 +6,7 @@ use reqwest::Client;
 use super::models::{
     AccountStatus, Album, AlbumWithTracks, ApiResponse, Artist, ArtistBriefInfo, ArtistTracksPage,
     DiffTrackItem, DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist, LandingChartResult,
-    LandingPersonalPlaylistsResult, LikedAlbumIdItem, LikedArtistIdItem, Playlist, PlaylistDiffOperation,
+    LandingPersonalPlaylistsResult, LikedAlbumIdItem, LikedArtistIdItem, LikedPlaylistItem, Playlist, PlaylistDiffOperation,
     PlaylistVisibility, SearchResult, StationTracksResult, Track,
 };
 
@@ -94,6 +94,19 @@ impl YandexApiClient {
         let resp = self.client.get(&url).send().await?.error_for_status()?;
         let body: ApiResponse<Vec<Playlist>> = resp.json().await?;
         Ok(body.result)
+    }
+
+    /// Получает список сохранённых (понравившихся) плейлистов пользователя.
+    /// Это чужие плейлисты, которые пользователь сохранил себе: в
+    /// `/playlists/list` их нет (там только собственные), а каждый такой
+    /// плейлист принадлежит другому uid — грузить его надо по uid владельца.
+    /// GET /users/{uid}/likes/playlists
+    pub async fn get_liked_playlists(&self, uid: u64) -> Result<Vec<Playlist>, ApiError> {
+        let url = format!("{BASE_URL}/users/{uid}/likes/playlists");
+        let resp = self.client.get(&url).send().await?.error_for_status()?;
+        // Ответ — обёртки {playlist, timestamp}, не голые плейлисты
+        let body: ApiResponse<Vec<LikedPlaylistItem>> = resp.json().await?;
+        Ok(body.result.into_iter().map(|it| it.playlist).collect())
     }
 
     /// Получает метаданные и треки конкретного плейлиста пользователя по его kind
@@ -973,6 +986,16 @@ mod tests {
                 for (id, (c, title)) in dups {
                     println!("  DUPLICATE: track_id={id} ('{title}'): {c} copies!");
                 }
+            }
+
+            // Сохранённые чужие плейлисты: отдельный эндпоинт, грузится по uid владельца
+            let liked = client.get_liked_playlists(uid).await.expect("get_liked_playlists");
+            println!("LIKED PLAYLISTS COUNT: {}", liked.len());
+            for p in &liked {
+                let owner_uid = p.uid.expect("liked playlist uid");
+                let full = client.get_playlist_by_kind(owner_uid, p.kind_id()).await.expect("get_playlist_by_kind(owner)");
+                println!("=== LIKED PLAYLIST '{}' (owner={} kind={}) tracks={} ===", full.title, owner_uid, p.kind_id(), full.tracks.len());
+                assert!(!full.tracks.is_empty(), "liked playlist '{}' returned no tracks", full.title);
             }
         }
     }

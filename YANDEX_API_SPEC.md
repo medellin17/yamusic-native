@@ -94,25 +94,31 @@
    - Ответ: Массив объектов `Playlist` (без треков для экономии трафика).
    - Поля: `uid`, `kind`, `title`, `description`, `trackCount`, `cover` (мозаика или одиночная обложка), `ogImage`, `owner`.
 
-2. **Получение плейлиста с треками:**
+2. **Сохранённые (понравившиеся) плейлисты пользователя:**
+   - Эндпоинт: `GET https://api.music.yandex.net/users/{uid}/likes/playlists`
+   - Это чужие плейлисты, сохранённые пользователем себе; в `/playlists/list` их нет (там только собственные).
+   - Ответ — обёртки `[{playlist, timestamp}]`, не голые `Playlist` (как `likes/albums`).
+   - Инвариант: такой плейлист принадлежит другому uid и грузится только как `GET /users/{owner_uid}/playlists/{kind}`; запрос под uid текущего аккаунта возвращает 404 `playlist-not-found`.
+
+3. **Получение плейлиста с треками:**
    - Эндпоинт: `GET https://api.music.yandex.net/users/{uid}/playlists/{kind}?rich-tracks=true`
    - Параметр `rich-tracks=true` обязателен: без него возвращаются только ID треков вместо полных объектов.
    - Ответ: Объект `Playlist` с полем `tracks: Vec<PlaylistItem>`, где каждый элемент содержит полный объект `track` (`Track`).
 
-3. **Обложки плейлистов:**
+4. **Обложки плейлистов:**
    - Шаблон размера: `%%` заменяется на `{size}x{size}` (например, `200x200`).
    - Форматы: одиночная обложка (`cover.uri`), мозаика из 4 треков (`cover.itemsUri`), либо соц-обложка (`ogImage`).
 
-4. **Создание плейлиста:**
+5. **Создание плейлиста:**
    - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/create`
    - Форма: `title={название}&visibility=public`
    - Ответ: Созданный объект `Playlist` (`revision: 1`, уникальный `kind`).
 
-5. **Удаление плейлиста:**
+6. **Удаление плейлиста:**
    - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/{kind}/delete`
    - Форма: пустая (требуется OAuth авторизация).
 
-6. **Модификация состава плейлиста (Change Diff API):**
+7. **Модификация состава плейлиста (Change Diff API):**
    - Эндпоинт: `POST https://api.music.yandex.net/users/{uid}/playlists/{kind}/change`
    - Форма: `revision={rev}&diff={json_operations}`
    - **Добавление трека:**

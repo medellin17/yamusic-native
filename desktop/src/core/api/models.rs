@@ -852,6 +852,15 @@ pub struct LikedAlbumIdItem {
     pub timestamp: Option<String>,
 }
 
+/// Элемент ответа эндпоинта сохраненных плейлистов пользователя
+/// (GET /users/{uid}/likes/playlists): обёртка `{playlist, timestamp}`
+#[derive(Debug, Deserialize, Clone)]
+pub struct LikedPlaylistItem {
+    pub playlist: Playlist,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
 impl LikedAlbumIdItem {
     pub fn get_id(&self) -> Option<u64> {
         if let Some(album) = &self.album {

@@ -218,6 +218,9 @@ pub struct DesktopApp {
     // Пользовательские плейлисты
     collection_subtab: CollectionSubTab,
     user_playlists: Vec<Playlist>,
+    /// Сохранённые чужие плейлисты («Понравившиеся»): отдельная секция,
+    /// в меню «добавить трек в плейлист» не попадают — они не редактируемые.
+    liked_playlists: Vec<Playlist>,
     is_loading_playlists: bool,
     playlists_loaded: bool,
     selected_playlist: Option<(Playlist, Vec<Track>)>,
@@ -652,6 +655,7 @@ impl DesktopApp {
             collection_loaded: false,
             collection_subtab: CollectionSubTab::Liked,
             user_playlists: Vec::new(),
+            liked_playlists: Vec::new(),
             is_loading_playlists: false,
             playlists_loaded: false,
             selected_playlist: None,
@@ -761,6 +765,7 @@ impl DesktopApp {
         self.liked_tracks.clear();
         self.liked_track_ids.clear();
         self.user_playlists.clear();
+        self.liked_playlists.clear();
         self.selected_playlist = None;
         self.liked_albums.clear();
         self.liked_album_ids.clear();
@@ -1473,6 +1478,90 @@ impl DesktopApp {
         }
 
         (clicked_artist_id, any_clicked, any_hovered)
+    }
+
+    /// Сетка карточек плейлистов. Возвращает (kind, owner_uid) открытого плейлиста:
+    /// сохранённые чужие открываются только по uid владельца.
+    fn render_playlist_cards(
+        ui: &mut egui::Ui,
+        image_cache: &mut ImageCache,
+        playlists: &[Playlist],
+    ) -> Option<(u64, Option<u64>)> {
+        let mut open_playlist = None;
+        let avail_w = ui.available_width();
+        let card_w = 170.0;
+        let spacing = 16.0;
+        let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
+
+        for chunk in playlists.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
+
+                for pl in chunk {
+                    let card_h = 225.0;
+
+                    let frame = egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0));
+
+                    let card_resp = frame.show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.set_height(card_h);
+                        ui.vertical(|ui| {
+                            // Обложка плейлиста (150x150)
+                            let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
+                            let mut rendered_cover = false;
+                            if let Some(c_url) = pl.cover_url(200) {
+                                if let Some(tex) = image_cache.get_or_load(&c_url) {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        cover_rect,
+                                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    rendered_cover = true;
+                                }
+                            }
+                            if !rendered_cover {
+                                ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
+                                ui.painter().text(
+                                    cover_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "📁",
+                                    FontId::proportional(40.0),
+                                    Color32::from_rgb(255, 204, 0),
+                                );
+                            }
+                            ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
+
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&pl.title)
+                                        .font(FontId::proportional(14.0))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{} треков", pl.track_count))
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(140, 145, 160)),
+                            );
+                        });
+                    });
+
+                    if card_resp.response.interact(egui::Sense::click()).clicked() {
+                        open_playlist = Some((pl.kind_id(), pl.uid));
+                    }
+                }
+            });
+            ui.add_space(spacing);
+        }
+
+        open_playlist
     }
 
     /// Отрисовывает унифицированное контекстное меню для любого трека (ПКМ)
@@ -2423,7 +2512,7 @@ impl eframe::App for DesktopApp {
             // Пока идёт онбординг, не применяем данные прошлого аккаунта.
             let account_scoped = match &event {
                 PlayerEvent::LikedTracksLoaded(_)
-                | PlayerEvent::UserPlaylistsLoaded(_)
+                | PlayerEvent::UserPlaylistsLoaded { .. }
                 | PlayerEvent::LikedAlbumsLoaded(_)
                 | PlayerEvent::LikedAlbumIdsLoaded(_)
                 | PlayerEvent::AlbumLikeChanged { .. }
@@ -2576,8 +2665,9 @@ impl eframe::App for DesktopApp {
                         }
                     }
                 }
-                PlayerEvent::UserPlaylistsLoaded(playlists) => {
+                PlayerEvent::UserPlaylistsLoaded { playlists, liked_playlists } => {
                     self.user_playlists = playlists;
+                    self.liked_playlists = liked_playlists;
                     self.is_loading_playlists = false;
                     self.playlists_loaded = true;
                 }
@@ -2669,7 +2759,8 @@ impl eframe::App for DesktopApp {
                     self.status_text = "Трек добавлен в плейлист".to_string();
                     if let Some((pl, _tracks)) = &mut self.selected_playlist {
                         if pl.kind_id() == kind {
-                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                            let owner_uid = pl.uid;
+                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind, owner_uid });
                         }
                     }
                     // Обновляем список треков в локальном кэше плейлистов
@@ -5248,7 +5339,11 @@ impl eframe::App for DesktopApp {
 
                                                     for i in row_range {
                                                         let track = &tracks[i];
-                                                        let cur_pl_kind = Some(pl.kind_id());
+                                                        // «Удалить из этого плейлиста» — только для собственных:
+                                                        // у сохранённого чужого плейлиста прав на правку нет.
+                                                        let is_own_playlist = self.user_playlists.iter()
+                                                            .any(|p| p.kind_id() == pl.kind_id() && p.uid == pl.uid);
+                                                        let cur_pl_kind = if is_own_playlist { Some(pl.kind_id()) } else { None };
                                                         let (p_click, l_click, alb, art) = self.render_track_row(
                                                             ui, i, track, true, false, 240.0, 220.0, cur_pl_kind,
                                                         );
@@ -5349,101 +5444,54 @@ impl eframe::App for DesktopApp {
                                                         .color(Color32::from_rgb(255, 204, 0)),
                                                 );
                                             });
-                                        } else if self.user_playlists.is_empty() {
+                                        } else if self.user_playlists.is_empty() && self.liked_playlists.is_empty() {
                                             ui.add_space(20.0);
                                             ui.label(
                                                 egui::RichText::new("Плейлисты не найдены.")
                                                     .color(Color32::from_rgb(150, 155, 170)),
                                             );
                                         } else {
-                                            let mut open_kind = None;
+                                            let mut open_playlist = None;
 
                                             let scroll_out = egui::ScrollArea::vertical()
                                                 .id_salt("user_playlists_scroll")
                                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
-                                                    let avail_w = ui.available_width();
-                                                    let card_w = 170.0;
-                                                    let spacing = 16.0;
-                                                    let cols = ((avail_w + spacing) / (card_w + spacing)).floor().max(1.0) as usize;
+                                                    if let Some(opened) = Self::render_playlist_cards(ui, &mut self.image_cache, &self.user_playlists) {
+                                                        open_playlist = Some(opened);
+                                                    }
 
-                                                    for chunk in self.user_playlists.chunks(cols) {
+                                                    if !self.liked_playlists.is_empty() {
+                                                        ui.add_space(8.0);
                                                         ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
-
-                                                            for pl in chunk {
-                                                                let card_h = 225.0;
-
-                                                                let frame = egui::Frame::none()
-                                                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 7))
-                                                                    .rounding(Rounding::same(8.0))
-                                                                    .inner_margin(egui::Margin::same(10.0));
-
-                                                                let card_resp = frame.show(ui, |ui| {
-                                                                    ui.set_width(card_w);
-                                                                    ui.set_height(card_h);
-                                                                    ui.vertical(|ui| {
-                                                                        // Обложка плейлиста (150x150)
-                                                                        let cover_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(150.0, 150.0));
-                                                                        let mut rendered_cover = false;
-                                                                        if let Some(c_url) = pl.cover_url(200) {
-                                                                            if let Some(tex) = self.image_cache.get_or_load(&c_url) {
-                                                                                ui.painter().image(
-                                                                                    tex.id(),
-                                                                                    cover_rect,
-                                                                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                                                                    Color32::WHITE,
-                                                                                );
-                                                                                rendered_cover = true;
-                                                                            }
-                                                                        }
-                                                                        if !rendered_cover {
-                                                                            ui.painter().rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(32, 35, 45));
-                                                                            ui.painter().text(
-                                                                                cover_rect.center(),
-                                                                                egui::Align2::CENTER_CENTER,
-                                                                                "📁",
-                                                                                FontId::proportional(40.0),
-                                                                                Color32::from_rgb(255, 204, 0),
-                                                                            );
-                                                                        }
-                                                                        ui.allocate_exact_size(Vec2::new(150.0, 150.0), egui::Sense::hover());
-
-                                                                        ui.add_space(8.0);
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                egui::RichText::new(&pl.title)
-                                                                                    .font(FontId::proportional(14.0))
-                                                                                    .color(Color32::WHITE)
-                                                                                    .strong(),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                        ui.label(
-                                                                            egui::RichText::new(format!("{} треков", pl.track_count))
-                                                                                .font(FontId::proportional(12.0))
-                                                                                .color(Color32::from_rgb(140, 145, 160)),
-                                                                        );
-                                                                    });
-                                                                });
-
-                                                                if card_resp.response.interact(egui::Sense::click()).clicked() {
-                                                                    open_kind = Some(pl.kind_id());
-                                                                }
-                                                            }
+                                                            ui.label(
+                                                                egui::RichText::new("Понравившиеся плейлисты")
+                                                                    .font(FontId::proportional(18.0))
+                                                                    .color(Color32::WHITE)
+                                                                    .strong(),
+                                                            );
+                                                            ui.add_space(8.0);
+                                                            ui.label(
+                                                                egui::RichText::new(format!("({} плейлистов)", self.liked_playlists.len()))
+                                                                    .font(FontId::proportional(14.0))
+                                                                    .color(Color32::from_rgb(140, 145, 160)),
+                                                            );
                                                         });
-                                                        ui.add_space(spacing);
+                                                        ui.add_space(12.0);
+                                                        if let Some(opened) = Self::render_playlist_cards(ui, &mut self.image_cache, &self.liked_playlists) {
+                                                            open_playlist = Some(opened);
+                                                        }
                                                     }
 
                                                     ui.add_space(40.0);
                                                 });
                                             self.content_scroll_id = Some(scroll_out.id);
 
-                                            if let Some(kind) = open_kind {
+                                            if let Some((kind, owner_uid)) = open_playlist {
                                                 self.push_nav_history();
                                                 self.is_loading_playlist_details = true;
-                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind });
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadPlaylistDetails { kind, owner_uid });
                                             }
                                         }
                                     }

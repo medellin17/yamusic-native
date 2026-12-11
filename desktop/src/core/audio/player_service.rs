@@ -52,8 +52,11 @@ pub enum PlayerCommand {
     LoadLikedAlbumIds,
     /// Переключить сохранение альбома в «Мои альбомы»
     ToggleAlbumLike(Album),
-    /// Загрузить треки конкретного плейлиста по kind
-    LoadPlaylistDetails { kind: u64 },
+    /// Загрузить треки конкретного плейлиста по kind.
+    /// `owner_uid` — владелец плейлиста: для сохранённых чужих плейлистов это
+    /// не текущий аккаунт, и запрос под uid аккаунта вернёт 404.
+    /// None = плейлист текущего аккаунта.
+    LoadPlaylistDetails { kind: u64, owner_uid: Option<u64> },
     /// Загрузить метаданные и треки альбома по album_id
     LoadAlbumDetails { album_id: u64 },
     /// Загрузить профиль, популярные треки и дискографию исполнителя по artist_id
@@ -226,8 +229,12 @@ pub enum PlayerEvent {
     },
     /// Список любимых треков коллекции загружен
     LikedTracksLoaded(Vec<Track>),
-    /// Список плейлистов пользователя загружен
-    UserPlaylistsLoaded(Vec<Playlist>),
+    /// Список плейлистов пользователя загружен:
+    /// собственные плейлисты и сохранённые чужие (понравившиеся)
+    UserPlaylistsLoaded {
+        playlists: Vec<Playlist>,
+        liked_playlists: Vec<Playlist>,
+    },
     /// Список сохраненных альбомов пользователя загружен
     LikedAlbumsLoaded(Vec<Album>),
     /// Список id сохраненных альбомов пользователя загружен (лёгкий синхронизационный список)
@@ -1105,30 +1112,59 @@ impl PlayerService {
                             let uid = status.account.uid;
                             match api_clone.get_user_playlists(uid).await {
                                 Ok(playlists) => {
-                                    // Обогащаем плейлисты треками параллельно для мгновенной проверки (in_pl)
+                                    // Сохранённые чужие плейлисты лежат на отдельном
+                                    // эндпоинте и в /playlists/list не попадают.
+                                    // Их отказ не должен ронять свои плейлисты.
+                                    let liked_playlists = api_clone
+                                        .get_liked_playlists(uid)
+                                        .await
+                                        .unwrap_or_default();
+
+                                    // Обогащаем плейлисты треками параллельно для мгновенной проверки (in_pl).
+                                    // Грузим каждый по uid его владельца: для чужих плейлистов
+                                    // uid текущего аккаунта даёт 404 playlist-not-found.
+                                    let mut combined: Vec<(bool, crate::core::api::Playlist)> = Vec::new();
+                                    combined.extend(playlists.into_iter().map(|pl| (true, pl)));
+                                    combined.extend(liked_playlists.into_iter().map(|pl| (false, pl)));
+
                                     let mut set = tokio::task::JoinSet::new();
-                                    for (idx, pl) in playlists.into_iter().enumerate() {
+                                    for (idx, (_own, pl)) in combined.iter().enumerate() {
                                         let api = api_clone.clone();
+                                        let owner_uid = pl.uid.unwrap_or(uid);
+                                        let kind = pl.kind_id();
+                                        let pl_clone = pl.clone();
                                         set.spawn(async move {
-                                            match api.get_playlist_by_kind(uid, pl.kind_id()).await {
+                                            match api.get_playlist_by_kind(owner_uid, kind).await {
                                                 Ok(full) => (idx, full),
-                                                Err(_) => (idx, pl),
+                                                Err(_) => (idx, pl_clone),
                                             }
                                         });
                                     }
-                                    let mut full_playlists = Vec::new();
+                                    let mut full_combined: Vec<(usize, crate::core::api::Playlist)> = Vec::new();
                                     while let Some(res) = set.join_next().await {
                                         if let Ok(item) = res {
-                                            full_playlists.push(item);
+                                            full_combined.push(item);
                                         }
                                     }
                                     if auth_epoch.load(Ordering::SeqCst) != epoch {
                                         return;
                                     }
-                                    full_playlists.sort_by_key(|(idx, _)| *idx);
-                                    let full_playlists: Vec<crate::core::api::Playlist> = full_playlists.into_iter().map(|(_, pl)| pl).collect();
-                                    let count = full_playlists.len();
-                                    let _ = event_tx.send(PlayerEvent::UserPlaylistsLoaded(full_playlists));
+                                    full_combined.sort_by_key(|(idx, _)| *idx);
+
+                                    let mut full_playlists: Vec<crate::core::api::Playlist> = Vec::new();
+                                    let mut full_liked: Vec<crate::core::api::Playlist> = Vec::new();
+                                    for (idx, pl) in full_combined {
+                                        if idx < combined.len() && combined[idx].0 {
+                                            full_playlists.push(pl);
+                                        } else {
+                                            full_liked.push(pl);
+                                        }
+                                    }
+                                    let count = full_playlists.len() + full_liked.len();
+                                    let _ = event_tx.send(PlayerEvent::UserPlaylistsLoaded {
+                                        playlists: full_playlists,
+                                        liked_playlists: full_liked,
+                                    });
                                     let _ = event_tx.send(PlayerEvent::StatusChanged(format!(
                                         "Загружено {} плейлистов",
                                         count
@@ -1216,7 +1252,7 @@ impl PlayerService {
                     });
                 }
             }
-            PlayerCommand::LoadPlaylistDetails { kind } => {
+            PlayerCommand::LoadPlaylistDetails { kind, owner_uid } => {
                 if let Some(api) = &self.api_client {
                     let api_clone = api.clone();
                     let event_tx = self.event_tx.clone();
@@ -1227,7 +1263,8 @@ impl PlayerService {
                             "Загрузка треков плейлиста...".to_string(),
                         ));
                         if let Ok(status) = api_clone.get_account_status().await {
-                            let uid = status.account.uid;
+                            // Сохранённый чужой плейлист существует только под uid владельца.
+                            let uid = owner_uid.unwrap_or(status.account.uid);
                             match api_clone.get_playlist_by_kind(uid, kind).await {
                                 Ok(playlist) => {
                                     if auth_epoch.load(Ordering::SeqCst) != epoch {
