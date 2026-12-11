@@ -64,7 +64,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let token = &args[2];
         auth::save_token(token)?;
         core::config::clear_cached_liked_tracks();
-        println!("[OK] Токен успешно сохранен в: {}", auth::get_token_file_path().display());
+        println!(
+            "[OK] Токен успешно сохранен в: {}",
+            auth::get_token_file_path().display()
+        );
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--wave-smoke" {
@@ -96,11 +99,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "windows")]
         attach_console();
         let enabled = args[2] == "on";
-        core::autostart::set_autostart_enabled(enabled)
-            .map_err(|e| format!("автозапуск: {e}"))?;
+        core::autostart::set_autostart_enabled(enabled).map_err(|e| format!("автозапуск: {e}"))?;
         println!(
             "[OK] автозапуск {}",
-            if enabled { "включён" } else { "выключен" }
+            if enabled {
+                "включён"
+            } else {
+                "выключен"
+            }
         );
         return Ok(());
     }
@@ -110,11 +116,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         {
             let show = args[2] == "on";
-            core::autostart::set_show_window(show)
-                .map_err(|e| format!("автозапуск: {e}"))?;
+            core::autostart::set_show_window(show).map_err(|e| format!("автозапуск: {e}"))?;
             println!(
                 "[OK] окно при автозапуске: {}",
-                if show { "показывать" } else { "трей" }
+                if show {
+                    "показывать"
+                } else {
+                    "трей"
+                }
             );
         }
         #[cfg(not(target_os = "linux"))]
@@ -136,7 +145,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         match core::instance::acquire(mode) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) if play_smoke => {
-                eprintln!("[ERROR] YaMusic уже запущен: smoke-режим не может занять аудио и MPRIS.");
+                eprintln!(
+                    "[ERROR] YaMusic уже запущен: smoke-режим не может занять аудио и MPRIS."
+                );
                 std::process::exit(2);
             }
             Ok(None) => {
@@ -159,7 +170,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (audio_event_tx, audio_event_rx) = unbounded_channel();
     AudioWorker::spawn(audio_cmd_rx, audio_event_tx, initial_volume);
 
-    println!("[OK] Аудиодвижок rodio запущен (громкость: {:.0}%).", initial_volume * 100.0);
+    println!(
+        "[OK] Аудиодвижок rodio запущен (громкость: {:.0}%).",
+        initial_volume * 100.0
+    );
 
     // Инициализация API клиента: сначала ищем сохраненный токен, затем LevelDB.
     // Фактическую валидацию токена и событие AuthStateChanged выполняет PlayerService.
@@ -249,7 +263,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         && initial_authenticated
         && args.iter().any(|a| a == "--tray" || a == "--minimized");
 
-
     // Запуск GUI приложения eframe/egui
     ui::run_desktop_app(
         player_cmd_tx,
@@ -280,7 +293,10 @@ async fn run_wave_smoke() {
                     if let Some(track) = &item.track {
                         println!("     {}. {} - {}", i + 1, track.title, track.artist_names());
                         if let Ok(url) = client.get_stream_url(&track.id_string()).await {
-                            println!("        Прямой аудиопоток (MP3): {}... (подписан)", &url[..40]);
+                            println!(
+                                "        Прямой аудиопоток (MP3): {}... (подписан)",
+                                &url[..40]
+                            );
                         }
                     }
                 }

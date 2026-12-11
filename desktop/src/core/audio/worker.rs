@@ -1,8 +1,8 @@
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{Decoder, OutputStream, Sink, Source};
 use std::io::Cursor;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, OutputStream, Sink, Source};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::audio::stream_reader::ProgressiveStreamReader;
@@ -106,7 +106,9 @@ impl AudioWorker {
         let mut stream_pair = match OutputStream::try_default() {
             Ok(pair) => Some(pair),
             Err(e) => {
-                let _ = event_tx.send(AudioEvent::Error(format!("Ошибка инициализации WASAPI: {e}")));
+                let _ = event_tx.send(AudioEvent::Error(format!(
+                    "Ошибка инициализации WASAPI: {e}"
+                )));
                 None
             }
         };
@@ -131,25 +133,23 @@ impl AudioWorker {
             println!("[AudioWorker] Инициализирован вывод звука: {dev}");
         }
 
-        let migrate_or_recreate_stream = |
-            stream_pair: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
-            sink: &mut Option<Sink>,
-            current_device_name: &mut Option<String>,
-            new_dev_name: Option<String>,
-            current_vol: f32,
-            current_track: &Option<CurrentTrackInfo>,
-            is_playing: &mut bool,
-            last_known_pos: Duration,
-            event_tx: &UnboundedSender<AudioEvent>,
-        | {
-            if let Some(s) = sink.take() {
-                s.stop();
-            }
-            *stream_pair = None;
+        let migrate_or_recreate_stream =
+            |stream_pair: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
+             sink: &mut Option<Sink>,
+             current_device_name: &mut Option<String>,
+             new_dev_name: Option<String>,
+             current_vol: f32,
+             current_track: &Option<CurrentTrackInfo>,
+             is_playing: &mut bool,
+             last_known_pos: Duration,
+             event_tx: &UnboundedSender<AudioEvent>| {
+                if let Some(s) = sink.take() {
+                    s.stop();
+                }
+                *stream_pair = None;
 
-            match OutputStream::try_default() {
-                Ok(pair) => {
-                    match Sink::try_new(&pair.1) {
+                match OutputStream::try_default() {
+                    Ok(pair) => match Sink::try_new(&pair.1) {
                         Ok(new_sink) => {
                             new_sink.set_volume(current_vol.powi(2));
                             *current_device_name = new_dev_name.clone();
@@ -158,7 +158,9 @@ impl AudioWorker {
                                 if *is_playing {
                                     let appended = match &track.source {
                                         ActiveSource::Bytes(bytes) => {
-                                            if let Ok(src) = Decoder::new(Cursor::new(bytes.clone())) {
+                                            if let Ok(src) =
+                                                Decoder::new(Cursor::new(bytes.clone()))
+                                            {
                                                 new_sink.append(src);
                                                 true
                                             } else {
@@ -178,7 +180,8 @@ impl AudioWorker {
                                     if appended {
                                         let _ = new_sink.try_seek(last_known_pos);
                                         new_sink.play();
-                                        let _ = event_tx.send(AudioEvent::PositionUpdated(last_known_pos));
+                                        let _ = event_tx
+                                            .send(AudioEvent::PositionUpdated(last_known_pos));
                                     }
                                 }
                             }
@@ -194,13 +197,12 @@ impl AudioWorker {
                         Err(e) => {
                             eprintln!("[AudioWorker] Ошибка создания Sink при переключении устройства: {e}");
                         }
+                    },
+                    Err(e) => {
+                        eprintln!("[AudioWorker] Ошибка OutputStream::try_default() при переключении устройства: {e}");
                     }
                 }
-                Err(e) => {
-                    eprintln!("[AudioWorker] Ошибка OutputStream::try_default() при переключении устройства: {e}");
-                }
-            }
-        };
+            };
 
         loop {
             // Опрашиваем команды каждые 50 мс для мгновенного отклика и плавного обновления позиции
@@ -259,7 +261,8 @@ impl AudioWorker {
                             Err(e) => {
                                 is_playing = false;
                                 current_track = None;
-                                let _ = event_tx.send(AudioEvent::Error(format!("Ошибка декодирования: {e}")));
+                                let _ = event_tx
+                                    .send(AudioEvent::Error(format!("Ошибка декодирования: {e}")));
                             }
                         }
                     }
@@ -317,7 +320,9 @@ impl AudioWorker {
                             Err(e) => {
                                 is_playing = false;
                                 current_track = None;
-                                let _ = event_tx.send(AudioEvent::Error(format!("Ошибка декодирования потока: {e}")));
+                                let _ = event_tx.send(AudioEvent::Error(format!(
+                                    "Ошибка декодирования потока: {e}"
+                                )));
                             }
                         }
                     }
@@ -491,7 +496,10 @@ mod tests {
             println!("No default output device found!");
         }
 
-        let devices = host.output_devices().map(|d| d.filter_map(|dev| dev.name().ok()).collect::<Vec<_>>()).unwrap_or_default();
+        let devices = host
+            .output_devices()
+            .map(|d| d.filter_map(|dev| dev.name().ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
         println!("Available output devices: {:?}", devices);
     }
 
@@ -500,10 +508,18 @@ mod tests {
         for i in 1..=3 {
             println!("Cycle {i}: opening OutputStream::try_default()...");
             let stream_pair = OutputStream::try_default();
-            assert!(stream_pair.is_ok(), "Failed to create OutputStream on cycle {i}: {:?}", stream_pair.err());
+            assert!(
+                stream_pair.is_ok(),
+                "Failed to create OutputStream on cycle {i}: {:?}",
+                stream_pair.err()
+            );
             let (stream, handle) = stream_pair.unwrap();
             let sink = Sink::try_new(&handle);
-            assert!(sink.is_ok(), "Failed to create Sink on cycle {i}: {:?}", sink.err());
+            assert!(
+                sink.is_ok(),
+                "Failed to create Sink on cycle {i}: {:?}",
+                sink.err()
+            );
             let sink = sink.unwrap();
             sink.set_volume(0.5);
             println!("Cycle {i}: successfully created OutputStream and Sink, now dropping...");
@@ -565,7 +581,10 @@ mod tests {
         let sink2 = Sink::try_new(&handle2).expect("sink 2");
         let new_decoder = Decoder::new(Cursor::new(wav)).expect("new wav decoder");
         sink2.append(new_decoder);
-        assert!(sink2.try_seek(simulated_pos).is_ok(), "Failed to seek migrated stream to {simulated_pos:?}");
+        assert!(
+            sink2.try_seek(simulated_pos).is_ok(),
+            "Failed to seek migrated stream to {simulated_pos:?}"
+        );
         sink2.play();
 
         println!("Hot migration test successfully migrated audio playback to new stream at position {simulated_pos:?}!");

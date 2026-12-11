@@ -1,7 +1,7 @@
+use crate::core::api::Track;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use crate::core::api::Track;
 
 /// Персистентная конфигурация приложения
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -216,7 +216,13 @@ pub fn sanitize_filename(name: &str) -> String {
     let forbidden = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     let filtered: String = name
         .chars()
-        .map(|c| if forbidden.contains(&c) || (c as u32) < 32 { '_' } else { c })
+        .map(|c| {
+            if forbidden.contains(&c) || (c as u32) < 32 {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = filtered.trim_matches(|c| c == ' ' || c == '.');
     if trimmed.is_empty() {
@@ -405,7 +411,9 @@ fn import_legacy_tracks(target: &Path, candidates: &[PathBuf]) {
             if !is_mp3 {
                 continue;
             }
-            let Some(file_name) = path.file_name() else { continue };
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
             let dst = target.join(file_name);
             if dst.exists() {
                 continue;
@@ -476,7 +484,9 @@ enum CopyOutcome {
 /// атомарно падает, если цель уже существует: свежескачанный трек с ID3-тегами
 /// не будет перезаписан копией из старой папки.
 fn copy_no_clobber(src: &Path, dst: &Path) -> CopyOutcome {
-    let Some(file_name) = dst.file_name() else { return CopyOutcome::Failed };
+    let Some(file_name) = dst.file_name() else {
+        return CopyOutcome::Failed;
+    };
     // Имя `.part` не должно зависеть от длины трека: у длинных названий
     // `.{name}.{pid}.part` вылезает за NAME_MAX и копирование падает навсегда.
     let partial = dst.with_file_name(format!(
@@ -580,8 +590,8 @@ pub fn delete_downloaded_track(track: &Track) -> bool {
 
 /// Записывает ID3v2.3 теги (название, артист, альбом, год, номер трека, обложка) в MP3 файл
 pub fn embed_id3_metadata(file_path: &std::path::Path, track: &Track, cover_bytes: Option<&[u8]>) {
-    use id3::{Tag, TagLike, Version};
     use id3::frame::{Picture, PictureType};
+    use id3::{Tag, TagLike, Version};
 
     let mut tag = Tag::read_from_path(file_path).unwrap_or_else(|_| Tag::new());
     tag.set_title(track.title.clone());
@@ -669,7 +679,10 @@ fn reveal_target(path: &std::path::Path) -> PathBuf {
     if existing.is_dir() {
         existing
     } else {
-        existing.parent().map(|p| p.to_path_buf()).unwrap_or(existing)
+        existing
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or(existing)
     }
 }
 
@@ -770,7 +783,10 @@ pub fn get_lastfm_credentials(config: &AppConfig) -> Option<(String, String)> {
         }
     }
 
-    if let (Ok(k), Ok(s)) = (std::env::var("LASTFM_API_KEY"), std::env::var("LASTFM_SHARED_SECRET")) {
+    if let (Ok(k), Ok(s)) = (
+        std::env::var("LASTFM_API_KEY"),
+        std::env::var("LASTFM_SHARED_SECRET"),
+    ) {
         if !k.trim().is_empty() && !s.trim().is_empty() {
             return Some((k.trim().to_string(), s.trim().to_string()));
         }
@@ -839,7 +855,8 @@ pub fn load_pending_scrobbles() -> Vec<crate::core::scrobbler::ScrobbleItem> {
     let Ok(content) = fs::read_to_string(&path) else {
         return Vec::new();
     };
-    let Ok(mut items) = serde_json::from_str::<Vec<crate::core::scrobbler::ScrobbleItem>>(&content) else {
+    let Ok(mut items) = serde_json::from_str::<Vec<crate::core::scrobbler::ScrobbleItem>>(&content)
+    else {
         return Vec::new();
     };
 
@@ -941,7 +958,10 @@ mod tests {
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("Twenty One Pilots"), "Twenty One Pilots");
         assert_eq!(sanitize_filename("AC/DC"), "AC_DC");
-        assert_eq!(sanitize_filename("Track: Subtitle? *Yes*"), "Track_ Subtitle_ _Yes_");
+        assert_eq!(
+            sanitize_filename("Track: Subtitle? *Yes*"),
+            "Track_ Subtitle_ _Yes_"
+        );
         assert_eq!(sanitize_filename("...trailing dots..."), "trailing dots");
         assert_eq!(sanitize_filename("   "), "track");
     }
@@ -964,7 +984,6 @@ mod tests {
         fs::write(dir.join("Трек.mp3.part"), b"partial").unwrap();
 
         assert_eq!(downloads_stats_in(&dir), (1, 5));
-
     }
 
     /// Кнопка «Открыть папку» на Linux/macOS открывает каталог, даже если путь —
@@ -981,7 +1000,6 @@ mod tests {
 
         let missing = dir.join("_no_such_dir").join("_no_such_file.mp3");
         assert_eq!(reveal_target(&missing), dir);
-
     }
 
     /// Обход предков находит `downloads` только в репозитории приложения,
@@ -1006,7 +1024,11 @@ mod tests {
 
         let mut found = Vec::new();
         push_repo_downloads(&mut found, &deep, 4);
-        assert_eq!(found, vec![repo.join("downloads")], "найден downloads репозитория");
+        assert_eq!(
+            found,
+            vec![repo.join("downloads")],
+            "найден downloads репозитория"
+        );
 
         let mut foreign_found = Vec::new();
         push_repo_downloads(&mut foreign_found, &foreign_deep, 3);
@@ -1033,7 +1055,10 @@ mod tests {
 
         import_legacy_tracks(&target, &[legacy.clone()]);
 
-        assert!(target.join("Старый трек.mp3").exists(), "mp3 должен скопироваться");
+        assert!(
+            target.join("Старый трек.mp3").exists(),
+            "mp3 должен скопироваться"
+        );
         assert!(!target.join("заметка.txt").exists(), "не-MP3 не копируется");
         assert_eq!(
             fs::read(target.join("Уже на месте.mp3")).unwrap(),
@@ -1072,7 +1097,10 @@ mod tests {
 
         import_legacy_tracks(&target, &[legacy.clone()]);
 
-        assert!(!target.join("Нечитаемый.mp3").exists(), "копирование обязано провалиться");
+        assert!(
+            !target.join("Нечитаемый.mp3").exists(),
+            "копирование обязано провалиться"
+        );
         assert!(
             !target.join(".migrated_v1").exists(),
             "маркер не ставится при ошибке — импорт должен повториться"
@@ -1083,8 +1111,14 @@ mod tests {
         fs::write(&broken, b"id3").unwrap();
         import_legacy_tracks(&target, &[legacy]);
 
-        assert!(target.join("Нечитаемый.mp3").exists(), "повторный импорт копирует файл");
-        assert!(target.join(".migrated_v1").exists(), "успешный импорт ставит маркер");
+        assert!(
+            target.join("Нечитаемый.mp3").exists(),
+            "повторный импорт копирует файл"
+        );
+        assert!(
+            target.join(".migrated_v1").exists(),
+            "успешный импорт ставит маркер"
+        );
     }
 
     /// Достижение лимита не ставит маркер: импорт продолжится при следующем запуске.
@@ -1126,7 +1160,10 @@ mod tests {
 
         import_legacy_tracks(&target, &[legacy]);
 
-        assert!(target.join(&long_name).exists(), "длинное имя должно переноситься");
+        assert!(
+            target.join(&long_name).exists(),
+            "длинное имя должно переноситься"
+        );
         assert!(
             target.join(".migrated_v1").exists(),
             "перенос длинного имени — успех, маркер ставится"
@@ -1151,8 +1188,14 @@ mod tests {
 
         import_legacy_tracks(&target, &[legacy]);
 
-        assert!(!target.join("Концерт.mp3").exists(), "oversize-файл пропускается");
-        assert!(target.join("Обычный трек.mp3").exists(), "остальные копируются");
+        assert!(
+            !target.join("Концерт.mp3").exists(),
+            "oversize-файл пропускается"
+        );
+        assert!(
+            target.join("Обычный трек.mp3").exists(),
+            "остальные копируются"
+        );
         assert!(
             target.join(".migrated_v1").exists(),
             "пропуск oversize не считается сбоем — маркер ставится"

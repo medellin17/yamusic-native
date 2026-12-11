@@ -1,8 +1,8 @@
 #[cfg(target_os = "windows")]
 mod win32 {
+    use eframe::egui;
     use std::sync::OnceLock;
     use tokio::sync::mpsc::UnboundedSender;
-    use eframe::egui;
 
     use crate::core::audio::PlayerCommand;
 
@@ -132,7 +132,12 @@ mod win32 {
             lp_param: *mut std::ffi::c_void,
         ) -> isize;
         fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
-        fn GetMessageW(lp_msg: *mut std::ffi::c_void, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut std::ffi::c_void,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
         fn TranslateMessage(lp_msg: *const std::ffi::c_void) -> i32;
         fn DispatchMessageW(lp_msg: *const std::ffi::c_void) -> isize;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
@@ -140,7 +145,12 @@ mod win32 {
         fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
         pub fn IsWindowVisible(h_wnd: isize) -> i32;
         fn CreatePopupMenu() -> isize;
-        fn AppendMenuW(h_menu: isize, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+        fn AppendMenuW(
+            h_menu: isize,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
         fn TrackPopupMenu(
             h_menu: isize,
             u_flags: u32,
@@ -161,7 +171,13 @@ mod win32 {
 
     #[link(name = "gdi32")]
     extern "system" {
-        fn CreateBitmap(n_width: i32, n_height: i32, n_planes: u32, n_bit_count: u32, lp_bits: *const u8) -> isize;
+        fn CreateBitmap(
+            n_width: i32,
+            n_height: i32,
+            n_planes: u32,
+            n_bit_count: u32,
+            lp_bits: *const u8,
+        ) -> isize;
         fn DeleteObject(ho: isize) -> i32;
     }
 
@@ -222,7 +238,10 @@ mod win32 {
                         class_name.as_ptr(),
                         class_name.as_ptr(),
                         0,
-                        0, 0, 0, 0,
+                        0,
+                        0,
+                        0,
+                        0,
                         0,
                         0,
                         instance,
@@ -230,7 +249,8 @@ mod win32 {
                     );
 
                     if hwnd == 0 {
-                        let _ = hwnd_tx.send(Err("Не удалось создать служебное окно трея".to_string()));
+                        let _ =
+                            hwnd_tx.send(Err("Не удалось создать служебное окно трея".to_string()));
                         return;
                     }
 
@@ -259,18 +279,38 @@ mod win32 {
 
                     // Регистрируем глобальные системные горячие клавиши Windows
                     let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-                    let _ = RegisterHotKey(hwnd, HOTKEY_PLAY_PAUSE, ctrl_shift, 0x20 /* VK_SPACE */);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_NEXT_TRACK, ctrl_shift, 0x27 /* VK_RIGHT */);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_PREV_TRACK, ctrl_shift, 0x25 /* VK_LEFT */);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_LIKE, ctrl_shift, 0x4C /* 'L' */);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_WINDOW, ctrl_shift, 0x48 /* 'H' */);
+                    let _ = RegisterHotKey(
+                        hwnd,
+                        HOTKEY_PLAY_PAUSE,
+                        ctrl_shift,
+                        0x20, /* VK_SPACE */
+                    );
+                    let _ = RegisterHotKey(
+                        hwnd,
+                        HOTKEY_NEXT_TRACK,
+                        ctrl_shift,
+                        0x27, /* VK_RIGHT */
+                    );
+                    let _ = RegisterHotKey(
+                        hwnd,
+                        HOTKEY_PREV_TRACK,
+                        ctrl_shift,
+                        0x25, /* VK_LEFT */
+                    );
+                    let _ =
+                        RegisterHotKey(hwnd, HOTKEY_TOGGLE_LIKE, ctrl_shift, 0x4C /* 'L' */);
+                    let _ =
+                        RegisterHotKey(hwnd, HOTKEY_TOGGLE_WINDOW, ctrl_shift, 0x48 /* 'H' */);
                     let _ = RegisterHotKey(hwnd, HOTKEY_VOL_UP, ctrl_shift, 0x26 /* VK_UP */);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_VOL_DOWN, ctrl_shift, 0x28 /* VK_DOWN */);
+                    let _ =
+                        RegisterHotKey(hwnd, HOTKEY_VOL_DOWN, ctrl_shift, 0x28 /* VK_DOWN */);
 
                     let _ = hwnd_tx.send(Ok(hwnd));
 
                     let mut msg = std::mem::zeroed::<WinMsg>();
-                    while GetMessageW((&mut msg as *mut WinMsg) as *mut std::ffi::c_void, 0, 0, 0) > 0 {
+                    while GetMessageW((&mut msg as *mut WinMsg) as *mut std::ffi::c_void, 0, 0, 0)
+                        > 0
+                    {
                         TranslateMessage((&msg as *const WinMsg) as *const std::ffi::c_void);
                         DispatchMessageW((&msg as *const WinMsg) as *const std::ffi::c_void);
                     }
@@ -393,7 +433,9 @@ mod win32 {
                         let _ = state.player_cmd_tx.send(PlayerCommand::PreviousTrack);
                     }
                     HOTKEY_TOGGLE_LIKE => {
-                        let _ = state.player_cmd_tx.send(PlayerCommand::ToggleLikeCurrentTrack);
+                        let _ = state
+                            .player_cmd_tx
+                            .send(PlayerCommand::ToggleLikeCurrentTrack);
                     }
                     HOTKEY_TOGGLE_WINDOW => {
                         let is_vis = IsWindowVisible(state.app_hwnd) != 0;
@@ -421,7 +463,10 @@ mod win32 {
         if msg == WM_TRAY_CALLBACK {
             let event = l_param as u32;
             if let Some(state) = GLOBAL_TRAY_STATE.get() {
-                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK || event == NIN_BALLOONUSERCLICK {
+                if event == WM_LBUTTONUP
+                    || event == WM_LBUTTONDBLCLK
+                    || event == NIN_BALLOONUSERCLICK
+                {
                     // Клик ЛКМ или клик по всплывающему уведомлению Windows: развернуть и сфокусировать окно
                     ShowWindow(state.app_hwnd, SW_RESTORE);
                     ShowWindow(state.app_hwnd, SW_SHOW);
@@ -442,14 +487,21 @@ mod win32 {
                         "Показать плеер\0".encode_utf16().collect()
                     };
 
-                    let play_pause_title: Vec<u16> = "Воспроизведение / Пауза (Ctrl+Shift+Space)\0".encode_utf16().collect();
-                    let next_title: Vec<u16> = "Следующий трек (Ctrl+Shift+Right)\0".encode_utf16().collect();
-                    let like_title: Vec<u16> = "❤️ Мне нравится (Ctrl+Shift+L)\0".encode_utf16().collect();
+                    let play_pause_title: Vec<u16> = "Воспроизведение / Пауза (Ctrl+Shift+Space)\0"
+                        .encode_utf16()
+                        .collect();
+                    let next_title: Vec<u16> = "Следующий трек (Ctrl+Shift+Right)\0"
+                        .encode_utf16()
+                        .collect();
+                    let like_title: Vec<u16> =
+                        "❤️ Мне нравится (Ctrl+Shift+L)\0".encode_utf16().collect();
                     let wave_title: Vec<u16> = "🌊 Включить Мою Волну\0".encode_utf16().collect();
 
                     let is_auto = crate::core::autostart::is_autostart_enabled();
-                    let autostart_title: Vec<u16> = "Запускать вместе с Windows\0".encode_utf16().collect();
-                    let autostart_flags = MF_STRING | (if is_auto { MF_CHECKED } else { MF_UNCHECKED });
+                    let autostart_title: Vec<u16> =
+                        "Запускать вместе с Windows\0".encode_utf16().collect();
+                    let autostart_flags =
+                        MF_STRING | (if is_auto { MF_CHECKED } else { MF_UNCHECKED });
 
                     let exit_title: Vec<u16> = "Выход из YaMusic\0".encode_utf16().collect();
 
@@ -495,7 +547,9 @@ mod win32 {
                             let _ = state.player_cmd_tx.send(PlayerCommand::NextTrack);
                         }
                         4 => {
-                            let _ = state.player_cmd_tx.send(PlayerCommand::ToggleLikeCurrentTrack);
+                            let _ = state
+                                .player_cmd_tx
+                                .send(PlayerCommand::ToggleLikeCurrentTrack);
                         }
                         5 => {
                             let _ = state.player_cmd_tx.send(PlayerCommand::PlayWave);
@@ -606,7 +660,9 @@ pub struct TrayService;
 impl TrayService {
     pub fn show_window(&self) {}
     pub fn hide_window(&self) {}
-    pub fn is_window_visible(&self) -> bool { true }
+    pub fn is_window_visible(&self) -> bool {
+        true
+    }
     pub fn update_tooltip(&self, _text: &str) {}
     pub fn show_notification(&self, _title: &str, _text: &str) {}
 }

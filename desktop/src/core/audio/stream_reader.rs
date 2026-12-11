@@ -131,7 +131,10 @@ impl Read for ProgressiveStreamReader {
             }
 
             if let Some(ref err) = lock.error {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, err.clone()));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    err.clone(),
+                ));
             }
 
             let available = lock.data.len() as u64;

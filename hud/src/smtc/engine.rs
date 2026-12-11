@@ -2,8 +2,7 @@ use std::time::Duration;
 use windows::core::{Result, RuntimeType};
 use windows::Foundation::{AsyncStatus, IAsyncOperation};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession,
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -64,7 +63,10 @@ impl SmtcEngine {
     }
 
     /// Проверка AUMID (AppUserModelId)
-    pub fn is_yandex_session(&self, session: &GlobalSystemMediaTransportControlsSession) -> Result<bool> {
+    pub fn is_yandex_session(
+        &self,
+        session: &GlobalSystemMediaTransportControlsSession,
+    ) -> Result<bool> {
         let aumid = session.SourceAppUserModelId()?.to_string();
         let lower = aumid.to_lowercase();
         Ok(aumid == "ru.yandex.desktop.music"
@@ -76,19 +78,27 @@ impl SmtcEngine {
 
     /// Получение идентификатора приложения сессии
     pub fn get_session_aumid(&self, session: &GlobalSystemMediaTransportControlsSession) -> String {
-        session.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_else(|_| "Unknown".to_string())
+        session
+            .SourceAppUserModelId()
+            .map(|h| h.to_string())
+            .unwrap_or_else(|_| "Unknown".to_string())
     }
 
     /// Чтение метаданных трека и статуса воспроизведения
-    pub fn read_track_info(&self, session: &GlobalSystemMediaTransportControlsSession) -> Result<TrackInfo> {
+    pub fn read_track_info(
+        &self,
+        session: &GlobalSystemMediaTransportControlsSession,
+    ) -> Result<TrackInfo> {
         // Статус воспроизведения
-        let pb_info: GlobalSystemMediaTransportControlsSessionPlaybackInfo = session.GetPlaybackInfo()?;
+        let pb_info: GlobalSystemMediaTransportControlsSessionPlaybackInfo =
+            session.GetPlaybackInfo()?;
         let status = pb_info.PlaybackStatus()?;
         let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
 
         // Метаданные (Title, Artist, Album, Thumbnail)
         let props_op = session.TryGetMediaPropertiesAsync()?;
-        let props: GlobalSystemMediaTransportControlsSessionMediaProperties = wait_operation(&props_op)?;
+        let props: GlobalSystemMediaTransportControlsSessionMediaProperties =
+            wait_operation(&props_op)?;
 
         let title = props.Title()?.to_string();
         let artist = props.Artist()?.to_string();
@@ -104,7 +114,11 @@ impl SmtcEngine {
                             if let Ok(reader) = DataReader::CreateDataReader(&stream) {
                                 if let Ok(load_op) = reader.LoadAsync(size as u32) {
                                     let mut spins = 0;
-                                    while load_op.Status().map(|s| s == AsyncStatus::Started).unwrap_or(false) {
+                                    while load_op
+                                        .Status()
+                                        .map(|s| s == AsyncStatus::Started)
+                                        .unwrap_or(false)
+                                    {
                                         std::thread::sleep(Duration::from_millis(5));
                                         spins += 1;
                                         if spins > 400 {
@@ -135,7 +149,11 @@ impl SmtcEngine {
     }
 
     /// Отправка команды управления
-    pub fn send_command(&self, session: &GlobalSystemMediaTransportControlsSession, cmd: SmtcCommand) -> Result<bool> {
+    pub fn send_command(
+        &self,
+        session: &GlobalSystemMediaTransportControlsSession,
+        cmd: SmtcCommand,
+    ) -> Result<bool> {
         match cmd {
             SmtcCommand::Play => wait_operation(&session.TryPlayAsync()?),
             SmtcCommand::Pause => wait_operation(&session.TryPauseAsync()?),

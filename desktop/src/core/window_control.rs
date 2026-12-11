@@ -48,10 +48,7 @@ pub fn is_focused() -> bool {
 }
 
 fn hypr_active_is_ours() -> Option<bool> {
-    let own = own_client()?
-        .get("address")?
-        .as_str()?
-        .to_string();
+    let own = own_client()?.get("address")?.as_str()?.to_string();
     let response = hypr_request("j/activewindow")?;
     let active: serde_json::Value = serde_json::from_str(&response).ok()?;
     let active = active.get("address")?.as_str()?;
@@ -67,7 +64,9 @@ pub enum Backend {
 
 pub fn detect() -> Backend {
     detect_from(
-        std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty()),
+        std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|s| !s.is_empty()),
         std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()),
         hypr_socket(),
     )
@@ -264,24 +263,16 @@ fn restore_target(
         .map(str::to_string)
 }
 
-fn monitor_active_workspace_from(
-    monitors: &serde_json::Value,
-    monitor_id: i64,
-) -> Option<String> {
+fn monitor_active_workspace_from(monitors: &serde_json::Value, monitor_id: i64) -> Option<String> {
     monitors
         .as_array()?
         .iter()
-        .find(|monitor| {
-            monitor.get("id").and_then(|value| value.as_i64()) == Some(monitor_id)
-        })
+        .find(|monitor| monitor.get("id").and_then(|value| value.as_i64()) == Some(monitor_id))
         .and_then(|monitor| monitor.get("activeWorkspace")?.get("name")?.as_str())
         .map(str::to_string)
 }
 
-fn workspaces_on_monitor_from(
-    workspaces: &serde_json::Value,
-    monitor_id: i64,
-) -> Vec<String> {
+fn workspaces_on_monitor_from(workspaces: &serde_json::Value, monitor_id: i64) -> Vec<String> {
     workspaces
         .as_array()
         .map(|items| {
@@ -345,11 +336,7 @@ struct WindowSnapshot {
 
 fn snapshot_from(client: &serde_json::Value) -> Option<WindowSnapshot> {
     let address = client.get("address")?.as_str()?.to_string();
-    let workspace = client
-        .get("workspace")?
-        .get("name")?
-        .as_str()?
-        .to_string();
+    let workspace = client.get("workspace")?.get("name")?.as_str()?.to_string();
     let monitor = client.get("monitor")?.as_i64()?;
     let size = client.get("size")?.as_array()?;
     let width = size.first()?.as_i64()?;
@@ -417,9 +404,7 @@ fn resize_command(width: i64, height: i64, selector: &str) -> String {
 }
 
 fn float_command(action: &str, selector: &str) -> String {
-    format!(
-        "dispatch hl.dsp.window.float({{ action = \"{action}\", window = \"{selector}\" }})"
-    )
+    format!("dispatch hl.dsp.window.float({{ action = \"{action}\", window = \"{selector}\" }})")
 }
 
 /// Порядок обязателен: `center` до `float on` → "No floating window found".
@@ -470,11 +455,7 @@ fn hud_rollback_commands(
         commands.push(set_prop_command("no_shadow", "unset", selector));
     }
     if applied.resized {
-        commands.push(resize_command(
-            previous_size.0,
-            previous_size.1,
-            selector,
-        ));
+        commands.push(resize_command(previous_size.0, previous_size.1, selector));
     }
     if applied.float_on {
         commands.push(float_command("off", selector));
@@ -747,16 +728,15 @@ mod tests {
     use super::*;
 
     fn back(socket: Option<&str>) -> Backend {
-        detect_from(
-            Some("wayland-1".into()),
-            None,
-            socket.map(PathBuf::from),
-        )
+        detect_from(Some("wayland-1".into()), None, socket.map(PathBuf::from))
     }
 
     #[test]
     fn hyprland_when_wayland_and_socket() {
-        assert!(matches!(back(Some("/run/hypr/x/.socket.sock")), Backend::Hyprland(_)));
+        assert!(matches!(
+            back(Some("/run/hypr/x/.socket.sock")),
+            Backend::Hyprland(_)
+        ));
     }
 
     #[test]
@@ -766,10 +746,7 @@ mod tests {
 
     #[test]
     fn x11_only_when_no_wayland() {
-        assert_eq!(
-            detect_from(None, Some(":0".into()), None),
-            Backend::X11
-        );
+        assert_eq!(detect_from(None, Some(":0".into()), None), Backend::X11);
     }
 
     #[test]

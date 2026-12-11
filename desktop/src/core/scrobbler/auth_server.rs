@@ -25,7 +25,9 @@ pub async fn wait_for_auth_callback(
     timeout_duration: Duration,
 ) -> Result<String, AuthServerError> {
     let addr = format!("127.0.0.1:{AUTH_PORT}");
-    let listener = TcpListener::bind(&addr).await.map_err(|_| AuthServerError::PortBusy(AUTH_PORT))?;
+    let listener = TcpListener::bind(&addr)
+        .await
+        .map_err(|_| AuthServerError::PortBusy(AUTH_PORT))?;
 
     tokio::select! {
         accept_res = listener.accept() => {
@@ -116,10 +118,16 @@ mod tests {
     #[test]
     fn test_parse_token() {
         let line = "GET /callback?token=abc123xyz&utm=none HTTP/1.1";
-        assert_eq!(parse_token_from_request(line), Some("abc123xyz".to_string()));
+        assert_eq!(
+            parse_token_from_request(line),
+            Some("abc123xyz".to_string())
+        );
 
         let line2 = "GET /callback?foo=bar&token=target_token HTTP/1.1";
-        assert_eq!(parse_token_from_request(line2), Some("target_token".to_string()));
+        assert_eq!(
+            parse_token_from_request(line2),
+            Some("target_token".to_string())
+        );
 
         let line3 = "GET /callback HTTP/1.1";
         assert_eq!(parse_token_from_request(line3), None);

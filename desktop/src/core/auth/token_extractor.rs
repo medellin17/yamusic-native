@@ -13,7 +13,11 @@ impl YandexToken {
     /// Маскированная версия токена для безопасного логирования и отображения в UI
     pub fn masked(&self) -> String {
         if self.token.len() > 10 {
-            format!("{}...{}", &self.token[..5], &self.token[self.token.len() - 4..])
+            format!(
+                "{}...{}",
+                &self.token[..5],
+                &self.token[self.token.len() - 4..]
+            )
         } else {
             "***".to_string()
         }
@@ -42,12 +46,26 @@ pub fn get_leveldb_dir() -> Option<PathBuf> {
         let config_base = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))?;
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
 
         let candidates = [
-            config_base.join("YandexMusic").join("Local Storage").join("leveldb"),
-            config_base.join("yandex-music").join("Local Storage").join("leveldb"),
-            config_base.join("Yandex").join("YandexMusic").join("Local Storage").join("leveldb"),
+            config_base
+                .join("YandexMusic")
+                .join("Local Storage")
+                .join("leveldb"),
+            config_base
+                .join("yandex-music")
+                .join("Local Storage")
+                .join("leveldb"),
+            config_base
+                .join("Yandex")
+                .join("YandexMusic")
+                .join("Local Storage")
+                .join("leveldb"),
         ];
 
         for c in candidates {
@@ -68,7 +86,7 @@ pub fn extract_token() -> Option<YandexToken> {
 /// Сканирует указанную директорию на наличие файлов *.ldb и *.log
 pub fn extract_token_from_dir(dir: &Path) -> Option<YandexToken> {
     let entries = std::fs::read_dir(dir).ok()?;
-    
+
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -90,7 +108,8 @@ pub fn extract_token_from_dir(dir: &Path) -> Option<YandexToken> {
 
     for file_path in files {
         if let Some(token) = extract_token_from_file(&file_path) {
-            let filename = file_path.file_name()
+            let filename = file_path
+                .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_default();
             return Some(YandexToken {
@@ -206,7 +225,10 @@ pub fn find_volume_in_bytes(bytes: &[u8]) -> Option<f32> {
     let mut offset = 0;
     let mut last_found = None;
 
-    while let Some(pos) = bytes[offset..].windows(marker.len()).position(|w| w == marker) {
+    while let Some(pos) = bytes[offset..]
+        .windows(marker.len())
+        .position(|w| w == marker)
+    {
         let match_pos = offset + pos;
         let window_end = (match_pos + 160).min(bytes.len());
         let slice = &bytes[match_pos..window_end];
@@ -239,7 +261,10 @@ mod tests {
         let fake_payload = b"some prefix data {\"oauthToken\":\"y0__test_token_with_valid_length_1234567890abcdef_xyz\"} trailing data";
         let found = find_token_in_bytes(fake_payload);
         assert!(found.is_some());
-        assert_eq!(found.unwrap(), "y0__test_token_with_valid_length_1234567890abcdef_xyz");
+        assert_eq!(
+            found.unwrap(),
+            "y0__test_token_with_valid_length_1234567890abcdef_xyz"
+        );
     }
 
     #[test]

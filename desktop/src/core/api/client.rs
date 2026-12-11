@@ -1,13 +1,14 @@
-use std::time::Duration;
 use md5::{Digest, Md5};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
+use std::time::Duration;
 
 use super::models::{
     AccountStatus, Album, AlbumWithTracks, ApiResponse, Artist, ArtistBriefInfo, ArtistTracksPage,
-    DiffTrackItem, DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist, LandingChartResult,
-    LandingPersonalPlaylistsResult, LikedAlbumIdItem, LikedArtistIdItem, LikedPlaylistItem, Playlist, PlaylistDiffOperation,
-    PlaylistVisibility, SearchResult, StationTracksResult, Track,
+    DiffTrackItem, DownloadInfoItem, DownloadInfoXml, FeedbackEvent, GeneratedPlaylist,
+    LandingChartResult, LandingPersonalPlaylistsResult, LikedAlbumIdItem, LikedArtistIdItem,
+    LikedPlaylistItem, Playlist, PlaylistDiffOperation, PlaylistVisibility, SearchResult,
+    StationTracksResult, Track,
 };
 
 pub const DEFAULT_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
@@ -169,7 +170,11 @@ impl YandexApiClient {
         }
 
         // Иначе запрашиваем метаданные альбомов пакетами (до 100 за запрос) через POST /albums
-        let album_ids: Vec<String> = items.iter().filter_map(|it| it.get_id()).map(|id| id.to_string()).collect();
+        let album_ids: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.get_id())
+            .map(|id| id.to_string())
+            .collect();
         if album_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -211,19 +216,24 @@ impl YandexApiClient {
         let url = format!("{BASE_URL}/landing3?blocks=personalplaylists");
         let resp = self.client.get(&url).send().await?.error_for_status()?;
         let body: ApiResponse<LandingPersonalPlaylistsResult> = resp.json().await?;
-        
-        let playlists = body.result.blocks
+
+        let playlists = body
+            .result
+            .blocks
             .into_iter()
             .flat_map(|b| b.entities)
             .map(|e| e.data)
             .collect();
-            
+
         Ok(playlists)
     }
 
     /// Загружает полный список треков для сгенерированного умного плейлиста.
     /// Использует его индивидуальные uid и kind через GET /users/{uid}/playlists/{kind}?rich-tracks=true.
-    pub async fn get_generated_playlist_tracks(&self, playlist: &GeneratedPlaylist) -> Result<Vec<Track>, ApiError> {
+    pub async fn get_generated_playlist_tracks(
+        &self,
+        playlist: &GeneratedPlaylist,
+    ) -> Result<Vec<Track>, ApiError> {
         let uid = playlist.data.uid.ok_or_else(|| {
             ApiError::Format("Отсутствует UID в сгенерированном плейлисте".to_string())
         })?;
@@ -270,7 +280,12 @@ impl YandexApiClient {
     pub async fn get_artist_brief_info(&self, artist_id: u64) -> Result<ArtistBriefInfo, ApiError> {
         let brief_url = format!("{BASE_URL}/artists/{artist_id}/brief-info");
         let brief_fut = async {
-            let resp = self.client.get(&brief_url).send().await?.error_for_status()?;
+            let resp = self
+                .client
+                .get(&brief_url)
+                .send()
+                .await?
+                .error_for_status()?;
             let body: ApiResponse<ArtistBriefInfo> = resp.json().await?;
             Ok::<ArtistBriefInfo, ApiError>(body.result)
         };
@@ -311,11 +326,15 @@ impl YandexApiClient {
         &self,
         prev_track_id: Option<&str>,
     ) -> Result<StationTracksResult, ApiError> {
-        self.get_station_tracks("user:onyourwave", prev_track_id).await
+        self.get_station_tracks("user:onyourwave", prev_track_id)
+            .await
     }
 
     /// Получает список вариантов загрузки трека (битрейты, кодеки)
-    pub async fn get_download_info(&self, track_id: &str) -> Result<Vec<DownloadInfoItem>, ApiError> {
+    pub async fn get_download_info(
+        &self,
+        track_id: &str,
+    ) -> Result<Vec<DownloadInfoItem>, ApiError> {
         let url = format!("{BASE_URL}/tracks/{track_id}/download-info");
         let resp = self.client.get(&url).send().await?.error_for_status()?;
         let body: ApiResponse<Vec<DownloadInfoItem>> = resp.json().await?;
@@ -325,7 +344,7 @@ impl YandexApiClient {
     /// Получает прямую рабочую ссылку на MP3/AAC аудиопоток трека
     pub async fn get_stream_url(&self, track_id: &str) -> Result<String, ApiError> {
         let items = self.get_download_info(track_id).await?;
-        
+
         // Выбираем аудиопоток с максимальным битрейтом (320 kbps > 192 kbps > 128 kbps), отдавая приоритет MP3
         let best_item = items
             .iter()
@@ -345,13 +364,19 @@ impl YandexApiClient {
             .await?;
 
         let meta: DownloadInfoXml = quick_xml::de::from_str(&xml_resp)?;
-        let direct_url = generate_stream_url(&meta.host, &meta.path, &meta.ts, &meta.s, DEFAULT_SALT);
+        let direct_url =
+            generate_stream_url(&meta.host, &meta.path, &meta.ts, &meta.s, DEFAULT_SALT);
         Ok(direct_url)
     }
 
     /// Скачивает аудиофайл трека в буфер памяти (Vec<u8>)
     pub async fn download_track_bytes(&self, stream_url: &str) -> Result<Vec<u8>, ApiError> {
-        let resp = self.media_client.get(stream_url).send().await?.error_for_status()?;
+        let resp = self
+            .media_client
+            .get(stream_url)
+            .send()
+            .await?
+            .error_for_status()?;
         let bytes = resp.bytes().await?;
         Ok(bytes.to_vec())
     }
@@ -362,7 +387,12 @@ impl YandexApiClient {
         stream_url: &str,
         buffer: crate::core::audio::ProgressiveStreamBuffer,
     ) -> Result<(), ApiError> {
-        let mut resp = self.media_client.get(stream_url).send().await?.error_for_status()?;
+        let mut resp = self
+            .media_client
+            .get(stream_url)
+            .send()
+            .await?
+            .error_for_status()?;
         if let Some(len) = resp.content_length() {
             buffer.set_total_size(len);
         }
@@ -388,7 +418,11 @@ impl YandexApiClient {
     }
 
     /// Отправляет feedback-событие для обучения «Моей Волны» по конкретной станции
-    pub async fn send_station_feedback(&self, station_id: &str, event: &FeedbackEvent<'_>) -> Result<(), ApiError> {
+    pub async fn send_station_feedback(
+        &self,
+        station_id: &str,
+        event: &FeedbackEvent<'_>,
+    ) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/rotor/station/{station_id}/feedback");
         let _ = self.client.post(&url).json(event).send().await?;
         Ok(())
@@ -403,7 +437,13 @@ impl YandexApiClient {
     pub async fn like_track(&self, uid: u64, track_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/tracks/add-multiple");
         let params = [("track-ids", track_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -411,7 +451,13 @@ impl YandexApiClient {
     pub async fn unlike_track(&self, uid: u64, track_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/tracks/remove");
         let params = [("track-ids", track_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -419,7 +465,13 @@ impl YandexApiClient {
     pub async fn like_album(&self, uid: u64, album_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/albums/add-multiple");
         let params = [("album-ids", album_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -427,7 +479,13 @@ impl YandexApiClient {
     pub async fn unlike_album(&self, uid: u64, album_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/albums/remove");
         let params = [("album-ids", album_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -468,11 +526,14 @@ impl YandexApiClient {
         visibility: PlaylistVisibility,
     ) -> Result<Playlist, ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/playlists/create");
-        let params = [
-            ("title", title),
-            ("visibility", visibility.as_str()),
-        ];
-        let resp = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let params = [("title", title), ("visibility", visibility.as_str())];
+        let resp = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         let body: ApiResponse<Playlist> = resp.json().await?;
         Ok(body.result)
     }
@@ -496,7 +557,13 @@ impl YandexApiClient {
             ("revision", rev_str.as_str()),
             ("diff", diff_json.as_str()),
         ];
-        let resp = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let resp = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         let body: ApiResponse<Playlist> = resp.json().await?;
         Ok(body.result)
     }
@@ -528,7 +595,8 @@ impl YandexApiClient {
             id: track_id,
             album_id,
         };
-        self.add_tracks_to_playlist(uid, kind, revision, at, vec![item]).await
+        self.add_tracks_to_playlist(uid, kind, revision, at, vec![item])
+            .await
     }
 
     /// Удаляет один трек из плейлиста по его порядковому номеру (позиции 0..N)
@@ -594,7 +662,11 @@ impl YandexApiClient {
         }
 
         // Иначе запрашиваем метаданные артистов пакетами (до 100 за запрос) через POST /artists
-        let artist_ids: Vec<String> = items.iter().filter_map(|it| it.get_id()).map(|id| id.to_string()).collect();
+        let artist_ids: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.get_id())
+            .map(|id| id.to_string())
+            .collect();
         if artist_ids.is_empty() {
             return Ok(already_full);
         }
@@ -625,7 +697,13 @@ impl YandexApiClient {
     pub async fn like_artist(&self, uid: u64, artist_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/artists/add-multiple");
         let params = [("artist-ids", artist_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -633,7 +711,13 @@ impl YandexApiClient {
     pub async fn unlike_artist(&self, uid: u64, artist_id: &str) -> Result<(), ApiError> {
         let url = format!("{BASE_URL}/users/{uid}/likes/artists/remove");
         let params = [("artist-ids", artist_id)];
-        let _ = self.client.post(&url).form(&params).send().await?.error_for_status()?;
+        let _ = self
+            .client
+            .post(&url)
+            .form(&params)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 }
@@ -693,8 +777,14 @@ mod tests {
 
         let tracks = album.into_tracks();
         assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].cover_url(200).as_deref(), Some("https://avatars.yandex.net/get-music-content/123/abc/200x200"));
-        assert_eq!(tracks[0].albums.first().and_then(|a| a.id_u64()), Some(554433));
+        assert_eq!(
+            tracks[0].cover_url(200).as_deref(),
+            Some("https://avatars.yandex.net/get-music-content/123/abc/200x200")
+        );
+        assert_eq!(
+            tracks[0].albums.first().and_then(|a| a.id_u64()),
+            Some(554433)
+        );
     }
 
     /// Десериализация полной обёртки `ApiResponse<Vec<LikedAlbumIdItem>>`
@@ -736,7 +826,8 @@ mod tests {
                 {"id": 2001, "title": "Hit Song", "durationMs": 195000}
             ]
         }"#;
-        let info: ArtistBriefInfo = serde_json::from_str(json).expect("Failed to parse ArtistBriefInfo");
+        let info: ArtistBriefInfo =
+            serde_json::from_str(json).expect("Failed to parse ArtistBriefInfo");
         assert_eq!(info.artist.as_ref().and_then(|a| a.id_u64()), Some(9988));
         assert_eq!(info.albums.len(), 1);
         assert_eq!(info.popular_tracks.len(), 1);
@@ -759,7 +850,8 @@ mod tests {
                 }
             ]
         }"#;
-        let track: Track = serde_json::from_str(json).expect("Failed to parse Track with decomposed artists");
+        let track: Track =
+            serde_json::from_str(json).expect("Failed to parse Track with decomposed artists");
         let resolved = track.resolved_artists();
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0], ("Artist One".to_string(), Some(111)));
@@ -858,7 +950,8 @@ mod tests {
                 ]
             }
         }"#;
-        let res: LandingChartResult = serde_json::from_str(json).expect("deserialize LandingChartResult");
+        let res: LandingChartResult =
+            serde_json::from_str(json).expect("deserialize LandingChartResult");
         assert_eq!(res.chart.tracks.len(), 1);
         let tracks = res.chart.into_tracks();
         assert_eq!(tracks.len(), 1);
@@ -877,12 +970,25 @@ mod tests {
             println!("LIVE CHART TRACKS COUNT: {}", chart.tracks.len());
 
             let playlists_res = client.get_personal_playlists().await;
-            assert!(playlists_res.is_ok(), "Get personal playlists failed: {:?}", playlists_res.err());
+            assert!(
+                playlists_res.is_ok(),
+                "Get personal playlists failed: {:?}",
+                playlists_res.err()
+            );
             let playlists = playlists_res.unwrap();
-            assert!(!playlists.is_empty(), "Personal playlists should not be empty");
+            assert!(
+                !playlists.is_empty(),
+                "Personal playlists should not be empty"
+            );
             println!("LIVE PERSONAL PLAYLISTS COUNT: {}", playlists.len());
             for pl in &playlists {
-                println!(" - [{:?}] {} (uid: {:?}, kind: {:?})", pl.kind_type(), pl.data.title, pl.data.uid, pl.data.kind);
+                println!(
+                    " - [{:?}] {} (uid: {:?}, kind: {:?})",
+                    pl.kind_type(),
+                    pl.data.title,
+                    pl.data.uid,
+                    pl.data.kind
+                );
             }
         }
     }
@@ -893,13 +999,23 @@ mod tests {
             let client = YandexApiClient::new(auth.token.clone());
             let status = client.get_account_status().await.expect("account status");
             let uid = status.account.uid;
-            
+
             let albums_res = client.get_liked_albums(uid).await;
-            assert!(albums_res.is_ok(), "Get liked albums failed: {:?}", albums_res.err());
+            assert!(
+                albums_res.is_ok(),
+                "Get liked albums failed: {:?}",
+                albums_res.err()
+            );
             let albums = albums_res.unwrap();
             println!("LIVE LIKED ALBUMS COUNT: {}", albums.len());
             for alb in albums.iter().take(5) {
-                println!(" - [{}] {} ({:?}) - {}", alb.id_string(), alb.title_or_default(), alb.year, alb.artist_names());
+                println!(
+                    " - [{}] {} ({:?}) - {}",
+                    alb.id_string(),
+                    alb.title_or_default(),
+                    alb.year,
+                    alb.artist_names()
+                );
             }
         }
     }
@@ -926,34 +1042,59 @@ mod tests {
             let status = client.get_account_status().await.expect("account status");
             let uid = status.account.uid;
 
-            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            let pls = client
+                .get_user_playlists(uid)
+                .await
+                .expect("get_user_playlists");
             if let Some(test_pl) = pls.first() {
                 let kind = test_pl.kind_id();
-                let full_pl = client.get_playlist_by_kind(uid, kind).await.expect("get_playlist_by_kind");
+                let full_pl = client
+                    .get_playlist_by_kind(uid, kind)
+                    .await
+                    .expect("get_playlist_by_kind");
                 let rev = full_pl.revision.unwrap_or(0);
                 let at = 0;
-                
+
                 // Берем реальный существующий трек из любимых
-                let liked = client.get_liked_tracks(uid).await.expect("get_liked_tracks");
+                let liked = client
+                    .get_liked_tracks(uid)
+                    .await
+                    .expect("get_liked_tracks");
                 let test_track = liked.first().unwrap().clone();
                 let test_track_id = test_track.id_u64().unwrap();
                 let test_album_id = test_track.albums.first().and_then(|a| a.id_u64());
 
                 println!("Testing add_track_to_playlist uid={uid}, kind={kind}, rev={rev}, at={at}, track_id={test_track_id}, album_id={test_album_id:?}...");
-                let add_res = client.add_track_to_playlist(uid, kind, rev, at, test_track_id, test_album_id).await;
-                println!("Add result: {:?}", add_res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                let add_res = client
+                    .add_track_to_playlist(uid, kind, rev, at, test_track_id, test_album_id)
+                    .await;
+                println!(
+                    "Add result: {:?}",
+                    add_res.as_ref().map(|p| (p.revision, p.tracks.len()))
+                );
                 assert!(add_res.is_ok(), "Add failed: {:?}", add_res.err());
 
                 // Запрашиваем плейлист с сервера снова!
-                let re_fetched = client.get_playlist_by_kind(uid, kind).await.expect("re-fetch playlist");
+                let re_fetched = client
+                    .get_playlist_by_kind(uid, kind)
+                    .await
+                    .expect("re-fetch playlist");
                 let found_pos = re_fetched.track_position(test_track_id);
                 println!("Found added track at pos: {:?}", found_pos);
-                assert!(found_pos.is_some(), "Track was not found in re-fetched playlist!");
+                assert!(
+                    found_pos.is_some(),
+                    "Track was not found in re-fetched playlist!"
+                );
 
                 let new_rev = re_fetched.revision.unwrap_or(rev + 1);
                 let pos = found_pos.unwrap();
-                let rem_res = client.remove_track_from_playlist(uid, kind, new_rev, pos).await;
-                println!("Remove result: {:?}", rem_res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                let rem_res = client
+                    .remove_track_from_playlist(uid, kind, new_rev, pos)
+                    .await;
+                println!(
+                    "Remove result: {:?}",
+                    rem_res.as_ref().map(|p| (p.revision, p.tracks.len()))
+                );
                 assert!(rem_res.is_ok(), "Remove failed: {:?}", rem_res.err());
             }
         }
@@ -966,10 +1107,16 @@ mod tests {
             let status = client.get_account_status().await.expect("account status");
             let uid = status.account.uid;
 
-            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            let pls = client
+                .get_user_playlists(uid)
+                .await
+                .expect("get_user_playlists");
             println!("USER PLAYLISTS COUNT: {}", pls.len());
             for p in &pls {
-                let full = client.get_playlist_by_kind(uid, p.kind_id()).await.expect("get_playlist_by_kind");
+                let full = client
+                    .get_playlist_by_kind(uid, p.kind_id())
+                    .await
+                    .expect("get_playlist_by_kind");
                 println!("=== PLAYLIST '{}' (kind={}) ===", full.title, p.kind_id());
                 println!("Total tracks in full: {}", full.tracks.len());
 
@@ -977,7 +1124,11 @@ mod tests {
                 let mut counts: HashMap<u64, (usize, String)> = HashMap::new();
                 for item in &full.tracks {
                     if let Some(id) = item.track_id_u64() {
-                        let title = item.track.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Unknown".to_string());
+                        let title = item
+                            .track
+                            .as_ref()
+                            .map(|t| t.title.clone())
+                            .unwrap_or_else(|| "Unknown".to_string());
                         counts.entry(id).or_insert((0, title)).0 += 1;
                     }
                 }
@@ -989,13 +1140,29 @@ mod tests {
             }
 
             // Сохранённые чужие плейлисты: отдельный эндпоинт, грузится по uid владельца
-            let liked = client.get_liked_playlists(uid).await.expect("get_liked_playlists");
+            let liked = client
+                .get_liked_playlists(uid)
+                .await
+                .expect("get_liked_playlists");
             println!("LIKED PLAYLISTS COUNT: {}", liked.len());
             for p in &liked {
                 let owner_uid = p.uid.expect("liked playlist uid");
-                let full = client.get_playlist_by_kind(owner_uid, p.kind_id()).await.expect("get_playlist_by_kind(owner)");
-                println!("=== LIKED PLAYLIST '{}' (owner={} kind={}) tracks={} ===", full.title, owner_uid, p.kind_id(), full.tracks.len());
-                assert!(!full.tracks.is_empty(), "liked playlist '{}' returned no tracks", full.title);
+                let full = client
+                    .get_playlist_by_kind(owner_uid, p.kind_id())
+                    .await
+                    .expect("get_playlist_by_kind(owner)");
+                println!(
+                    "=== LIKED PLAYLIST '{}' (owner={} kind={}) tracks={} ===",
+                    full.title,
+                    owner_uid,
+                    p.kind_id(),
+                    full.tracks.len()
+                );
+                assert!(
+                    !full.tracks.is_empty(),
+                    "liked playlist '{}' returned no tracks",
+                    full.title
+                );
             }
         }
     }
@@ -1007,9 +1174,15 @@ mod tests {
             let status = client.get_account_status().await.expect("account status");
             let uid = status.account.uid;
 
-            let pls = client.get_user_playlists(uid).await.expect("get_user_playlists");
+            let pls = client
+                .get_user_playlists(uid)
+                .await
+                .expect("get_user_playlists");
             for p in &pls {
-                let full = client.get_playlist_by_kind(uid, p.kind_id()).await.expect("get_playlist_by_kind");
+                let full = client
+                    .get_playlist_by_kind(uid, p.kind_id())
+                    .await
+                    .expect("get_playlist_by_kind");
                 let mut seen = std::collections::HashSet::new();
                 let mut dup_positions = Vec::new();
                 for (idx, item) in full.tracks.iter().enumerate() {
@@ -1023,11 +1196,21 @@ mod tests {
                     dup_positions.reverse(); // от больших индексов к меньшим
                     println!("Deduplicating playlist '{}' (kind={}): removing {} duplicate positions: {:?}", full.title, p.kind_id(), dup_positions.len(), dup_positions);
                     let rev = full.revision.unwrap_or(0);
-                    let res = client.remove_track_positions_from_playlist(uid, p.kind_id(), rev, &dup_positions).await;
-                    println!("Dedup result for '{}': {:?}", full.title, res.as_ref().map(|p| (p.revision, p.tracks.len())));
+                    let res = client
+                        .remove_track_positions_from_playlist(uid, p.kind_id(), rev, &dup_positions)
+                        .await;
+                    println!(
+                        "Dedup result for '{}': {:?}",
+                        full.title,
+                        res.as_ref().map(|p| (p.revision, p.tracks.len()))
+                    );
                     assert!(res.is_ok(), "Dedup failed: {:?}", res.err());
                 } else {
-                    println!("Playlist '{}' (kind={}) has no duplicates.", full.title, p.kind_id());
+                    println!(
+                        "Playlist '{}' (kind={}) has no duplicates.",
+                        full.title,
+                        p.kind_id()
+                    );
                 }
             }
         }
@@ -1041,11 +1224,20 @@ mod tests {
             let uid = status.account.uid;
 
             let artists_res = client.get_liked_artists(uid).await;
-            assert!(artists_res.is_ok(), "Get liked artists failed: {:?}", artists_res.err());
+            assert!(
+                artists_res.is_ok(),
+                "Get liked artists failed: {:?}",
+                artists_res.err()
+            );
             let artists = artists_res.unwrap();
             println!("LIVE LIKED ARTISTS COUNT: {}", artists.len());
             for art in artists.iter().take(5) {
-                println!(" - [{}] {} (likes: {:?})", art.id_string(), art.name, art.likes_count);
+                println!(
+                    " - [{}] {} (likes: {:?})",
+                    art.id_string(),
+                    art.name,
+                    art.likes_count
+                );
             }
         }
     }
@@ -1061,12 +1253,19 @@ mod tests {
             for track in liked.iter().take(3) {
                 let tid = track.id_string();
                 let info = client.get_download_info(&tid).await.expect("download info");
-                println!("TRACK: {} — {} (id={})", track.artist_names(), track.title, tid);
+                println!(
+                    "TRACK: {} — {} (id={})",
+                    track.artist_names(),
+                    track.title,
+                    tid
+                );
                 for it in &info {
-                    println!("  codec: {}, bitrate: {} kbps, direct: {}", it.codec, it.bitrate_in_kbps, it.direct);
+                    println!(
+                        "  codec: {}, bitrate: {} kbps, direct: {}",
+                        it.codec, it.bitrate_in_kbps, it.direct
+                    );
                 }
             }
         }
     }
 }
-

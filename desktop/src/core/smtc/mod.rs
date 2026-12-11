@@ -148,7 +148,8 @@ impl SmtcService {
             hwnd,
         };
 
-        let mut controls = MediaControls::new(config).map_err(|e| format!("SMTC init failed: {e}"))?;
+        let mut controls =
+            MediaControls::new(config).map_err(|e| format!("SMTC init failed: {e}"))?;
 
         let tx = cmd_tx.clone();
         controls

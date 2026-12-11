@@ -81,11 +81,23 @@ pub enum WaveStation {
     /// Радио по конкретному исполнителю («как этот исполнитель»)
     Artist { id: u64, name: String },
     /// Радио по музыкальному жанру
-    Genre { id: String, name: String, icon: String },
+    Genre {
+        id: String,
+        name: String,
+        icon: String,
+    },
     /// Радио по настроению
-    Mood { id: String, name: String, icon: String },
+    Mood {
+        id: String,
+        name: String,
+        icon: String,
+    },
     /// Радио по занятию
-    Activity { id: String, name: String, icon: String },
+    Activity {
+        id: String,
+        name: String,
+        icon: String,
+    },
 }
 
 impl Default for WaveStation {
@@ -118,7 +130,9 @@ impl WaveStation {
     pub fn subtitle(&self) -> String {
         match self {
             Self::MyWave => "Бесконечный персональный поток музыки под ваш вкус".to_string(),
-            Self::Artist { name, .. } => format!("Бесконечный поток: треки {name} и похожих исполнителей"),
+            Self::Artist { name, .. } => {
+                format!("Бесконечный поток: треки {name} и похожих исполнителей")
+            }
             Self::Genre { name, .. } => format!("Бесконечный радиопоток в жанре {name}"),
             Self::Mood { name, .. } => format!("Музыка под настроение: {name}"),
             Self::Activity { name, .. } => format!("Музыка для занятия: {name}"),
@@ -142,32 +156,112 @@ impl WaveStation {
     /// Популярные жанровые станции
     pub fn popular_genres() -> Vec<WaveStation> {
         vec![
-            WaveStation::Genre { id: "allrock".into(), name: "Рок".into(), icon: "🎸".into() },
-            WaveStation::Genre { id: "pop".into(), name: "Поп".into(), icon: "✨".into() },
-            WaveStation::Genre { id: "rap".into(), name: "Рэп и хип-хоп".into(), icon: "🎤".into() },
-            WaveStation::Genre { id: "electronics".into(), name: "Электроника".into(), icon: "🎹".into() },
-            WaveStation::Genre { id: "metal".into(), name: "Метал".into(), icon: "⚡".into() },
-            WaveStation::Genre { id: "indie".into(), name: "Инди".into(), icon: "🌿".into() },
-            WaveStation::Genre { id: "dance".into(), name: "Танцевальная".into(), icon: "🪩".into() },
-            WaveStation::Genre { id: "jazz".into(), name: "Джаз".into(), icon: "🎷".into() },
-            WaveStation::Genre { id: "rnb".into(), name: "R&B".into(), icon: "💔".into() },
-            WaveStation::Genre { id: "punk".into(), name: "Панк".into(), icon: "🥁".into() },
-            WaveStation::Genre { id: "blues".into(), name: "Блюз".into(), icon: "🎺".into() },
-            WaveStation::Genre { id: "classical".into(), name: "Классика".into(), icon: "🎻".into() },
-            WaveStation::Genre { id: "reggae".into(), name: "Регги".into(), icon: "🌴".into() },
-            WaveStation::Genre { id: "soundtrack".into(), name: "Саундтреки".into(), icon: "🎬".into() },
-            WaveStation::Genre { id: "ambient".into(), name: "Эмбиент".into(), icon: "🌌".into() },
+            WaveStation::Genre {
+                id: "allrock".into(),
+                name: "Рок".into(),
+                icon: "🎸".into(),
+            },
+            WaveStation::Genre {
+                id: "pop".into(),
+                name: "Поп".into(),
+                icon: "✨".into(),
+            },
+            WaveStation::Genre {
+                id: "rap".into(),
+                name: "Рэп и хип-хоп".into(),
+                icon: "🎤".into(),
+            },
+            WaveStation::Genre {
+                id: "electronics".into(),
+                name: "Электроника".into(),
+                icon: "🎹".into(),
+            },
+            WaveStation::Genre {
+                id: "metal".into(),
+                name: "Метал".into(),
+                icon: "⚡".into(),
+            },
+            WaveStation::Genre {
+                id: "indie".into(),
+                name: "Инди".into(),
+                icon: "🌿".into(),
+            },
+            WaveStation::Genre {
+                id: "dance".into(),
+                name: "Танцевальная".into(),
+                icon: "🪩".into(),
+            },
+            WaveStation::Genre {
+                id: "jazz".into(),
+                name: "Джаз".into(),
+                icon: "🎷".into(),
+            },
+            WaveStation::Genre {
+                id: "rnb".into(),
+                name: "R&B".into(),
+                icon: "💔".into(),
+            },
+            WaveStation::Genre {
+                id: "punk".into(),
+                name: "Панк".into(),
+                icon: "🥁".into(),
+            },
+            WaveStation::Genre {
+                id: "blues".into(),
+                name: "Блюз".into(),
+                icon: "🎺".into(),
+            },
+            WaveStation::Genre {
+                id: "classical".into(),
+                name: "Классика".into(),
+                icon: "🎻".into(),
+            },
+            WaveStation::Genre {
+                id: "reggae".into(),
+                name: "Регги".into(),
+                icon: "🌴".into(),
+            },
+            WaveStation::Genre {
+                id: "soundtrack".into(),
+                name: "Саундтреки".into(),
+                icon: "🎬".into(),
+            },
+            WaveStation::Genre {
+                id: "ambient".into(),
+                name: "Эмбиент".into(),
+                icon: "🌌".into(),
+            },
         ]
     }
 
     /// Популярные станции по настроению
     pub fn popular_moods() -> Vec<WaveStation> {
         vec![
-            WaveStation::Mood { id: "energetic".into(), name: "Бодрое".into(), icon: "⚡".into() },
-            WaveStation::Mood { id: "happy".into(), name: "Весёлое".into(), icon: "😄".into() },
-            WaveStation::Mood { id: "calm".into(), name: "Спокойное".into(), icon: "☕".into() },
-            WaveStation::Mood { id: "sad".into(), name: "Грустное".into(), icon: "🌧".into() },
-            WaveStation::Mood { id: "dark".into(), name: "Мрачное".into(), icon: "🌑".into() },
+            WaveStation::Mood {
+                id: "energetic".into(),
+                name: "Бодрое".into(),
+                icon: "⚡".into(),
+            },
+            WaveStation::Mood {
+                id: "happy".into(),
+                name: "Весёлое".into(),
+                icon: "😄".into(),
+            },
+            WaveStation::Mood {
+                id: "calm".into(),
+                name: "Спокойное".into(),
+                icon: "☕".into(),
+            },
+            WaveStation::Mood {
+                id: "sad".into(),
+                name: "Грустное".into(),
+                icon: "🌧".into(),
+            },
+            WaveStation::Mood {
+                id: "dark".into(),
+                name: "Мрачное".into(),
+                icon: "🌑".into(),
+            },
         ]
     }
 }
@@ -240,19 +334,30 @@ impl Playlist {
     }
 
     pub fn contains_track(&self, track_id: u64) -> bool {
-        self.tracks.iter().any(|item| item.track_id_u64() == Some(track_id))
+        self.tracks
+            .iter()
+            .any(|item| item.track_id_u64() == Some(track_id))
     }
 
     pub fn track_position(&self, track_id: u64) -> Option<usize> {
-        self.tracks.iter().position(|item| item.track_id_u64() == Some(track_id))
+        self.tracks
+            .iter()
+            .position(|item| item.track_id_u64() == Some(track_id))
     }
 
     /// Возвращает все позиции трека в плейлисте (в порядке убывания индексов для безопасного удаления)
     pub fn track_positions_descending(&self, track_id: u64) -> Vec<usize> {
-        let mut positions: Vec<usize> = self.tracks
+        let mut positions: Vec<usize> = self
+            .tracks
             .iter()
             .enumerate()
-            .filter_map(|(idx, item)| if item.track_id_u64() == Some(track_id) { Some(idx) } else { None })
+            .filter_map(|(idx, item)| {
+                if item.track_id_u64() == Some(track_id) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
             .collect();
         positions.reverse(); // сортируем от большего к меньшему
         positions
@@ -531,7 +636,11 @@ impl Track {
     pub fn is_explicit(&self) -> bool {
         self.explicit.unwrap_or(false)
             || self.content_warning.as_deref() == Some("explicit")
-            || self.disclaimers.as_ref().map(|d| d.iter().any(|s| s == "explicit")).unwrap_or(false)
+            || self
+                .disclaimers
+                .as_ref()
+                .map(|d| d.iter().any(|s| s == "explicit"))
+                .unwrap_or(false)
     }
     pub fn id_string(&self) -> String {
         match &self.id {
@@ -552,9 +661,17 @@ impl Track {
     pub fn artist_names(&self) -> String {
         let resolved = self.resolved_artists();
         if resolved.is_empty() {
-            self.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+            self.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         } else {
-            resolved.into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(", ")
+            resolved
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     }
 
@@ -573,9 +690,9 @@ impl Track {
     }
 
     pub fn cover_url(&self, size: u32) -> Option<String> {
-        self.cover_uri.as_ref().map(|uri| {
-            format!("https://{}", uri.replace("%%", &format!("{size}x{size}")))
-        })
+        self.cover_uri
+            .as_ref()
+            .map(|uri| format!("https://{}", uri.replace("%%", &format!("{size}x{size}"))))
     }
 }
 
@@ -652,7 +769,9 @@ impl Artist {
         }
 
         let primary_name = if !suffix.is_empty() && self.name.ends_with(&suffix) {
-            self.name[..self.name.len() - suffix.len()].trim().to_string()
+            self.name[..self.name.len() - suffix.len()]
+                .trim()
+                .to_string()
         } else if let Some(first_sep) = self.decomposed.first().and_then(|v| v.as_str()) {
             self.name
                 .split(first_sep)
@@ -929,7 +1048,6 @@ pub struct SearchResult {
     pub playlists: Option<SearchResultBlock<Playlist>>,
 }
 
-
 #[derive(Debug, Serialize, Clone)]
 #[serde(tag = "type")]
 pub enum FeedbackEvent<'a> {
@@ -1000,7 +1118,10 @@ impl DiffTrackItem {
     }
 
     pub fn with_album(id: u64, album_id: u64) -> Self {
-        Self { id, album_id: Some(album_id) }
+        Self {
+            id,
+            album_id: Some(album_id),
+        }
     }
 }
 
@@ -1176,7 +1297,8 @@ mod tests {
         let t2: Track = serde_json::from_str(json_explicit_cw).unwrap();
         assert!(t2.is_explicit());
 
-        let json_explicit_disclaimer = r#"{ "id": 3, "title": "Track 3", "disclaimers": ["explicit", "other"] }"#;
+        let json_explicit_disclaimer =
+            r#"{ "id": 3, "title": "Track 3", "disclaimers": ["explicit", "other"] }"#;
         let t3: Track = serde_json::from_str(json_explicit_disclaimer).unwrap();
         assert!(t3.is_explicit());
 

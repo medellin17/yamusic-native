@@ -36,10 +36,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     // `--tray` только там, где окно реально можно вернуть. Готовность трея на
     // момент входа проверяет сам `--tray` и при отсутствии иконки оставляет
     // окно видимым. Выбор «показывать окно» сохраняется при повторном включении.
-    let use_tray = tray_arg(
-        crate::core::window_control::can_hide(),
-        !uses_tray(),
-    );
+    let use_tray = tray_arg(crate::core::window_control::can_hide(), !uses_tray());
     write_atomic(&path, &entry_contents(&exe, use_tray))
 }
 
@@ -51,8 +48,8 @@ pub fn set_show_window(show: bool) -> Result<(), String> {
     if !is_autostart_enabled() {
         return Err("автозапуск выключен: сначала включите его".into());
     }
-    let contents = std::fs::read_to_string(&path)
-        .map_err(|e| format!("прочитать {}: {e}", path.display()))?;
+    let contents =
+        std::fs::read_to_string(&path).map_err(|e| format!("прочитать {}: {e}", path.display()))?;
     let use_tray = tray_arg(crate::core::window_control::can_hide(), show);
     let updated = set_exec_tray(&contents, use_tray)
         .ok_or_else(|| format!("в {} нет строки Exec", path.display()))?;
@@ -93,10 +90,7 @@ fn set_exec_tray(contents: &str, use_tray: bool) -> Option<String> {
     for line in contents.lines() {
         if let Some(exec) = line.trim().strip_prefix("Exec=") {
             if !replaced {
-                result.push_str(&format!(
-                    "Exec={}\n",
-                    with_tray_arg(exec, use_tray)
-                ));
+                result.push_str(&format!("Exec={}\n", with_tray_arg(exec, use_tray)));
                 replaced = true;
                 continue;
             }

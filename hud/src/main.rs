@@ -8,9 +8,9 @@ mod smtc;
 mod ui;
 
 #[cfg(windows)]
-use std::sync::mpsc::channel;
-#[cfg(windows)]
 use smtc::worker::SmtcWorker;
+#[cfg(windows)]
+use std::sync::mpsc::channel;
 
 #[cfg(windows)]
 fn attach_console() {
@@ -77,8 +77,18 @@ fn run_cli_smoke() {
             println!("[OK] Найдена сессия: {}", aumid);
             if let Ok(track) = engine.read_track_info(&session) {
                 println!("🎵 Трек:   {} - {}", track.title, track.artist);
-                println!("▶️ Статус: {}", if track.is_playing { "Playing" } else { "Paused" });
-                println!("🖼️ Обложка: {} байт", track.thumbnail_bytes.map(|b| b.len()).unwrap_or(0));
+                println!(
+                    "▶️ Статус: {}",
+                    if track.is_playing {
+                        "Playing"
+                    } else {
+                        "Paused"
+                    }
+                );
+                println!(
+                    "🖼️ Обложка: {} байт",
+                    track.thumbnail_bytes.map(|b| b.len()).unwrap_or(0)
+                );
             }
         } else {
             println!("[INFO] Сессия не найдена.");
@@ -88,5 +98,7 @@ fn run_cli_smoke() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("yamusic-hud is designed for Windows (WinRT Media Control). Use yamusic-desktop on Linux.");
+    eprintln!(
+        "yamusic-hud is designed for Windows (WinRT Media Control). Use yamusic-desktop on Linux."
+    );
 }

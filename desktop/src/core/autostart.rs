@@ -66,13 +66,17 @@ mod win32 {
 
     /// Включает или выключает автозапуск приложения со стартом Windows
     pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-        let exe_path = std::env::current_exe().map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
         unsafe {
             let sub_key: Vec<u16> = format!("{RUN_KEY_PATH}\0").encode_utf16().collect();
             let mut hkey: isize = 0;
-            let open_res = RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_WRITE, &mut hkey);
+            let open_res =
+                RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_WRITE, &mut hkey);
             if open_res != 0 {
-                return Err(format!("Не удалось открыть ключ реестра (код ошибки {open_res})"));
+                return Err(format!(
+                    "Не удалось открыть ключ реестра (код ошибки {open_res})"
+                ));
             }
 
             let val_name: Vec<u16> = format!("{APP_VALUE_NAME}\0").encode_utf16().collect();
@@ -91,13 +95,17 @@ mod win32 {
                 );
                 RegCloseKey(hkey);
                 if set_res != 0 {
-                    return Err(format!("Не удалось записать значение в реестр (код {set_res})"));
+                    return Err(format!(
+                        "Не удалось записать значение в реестр (код {set_res})"
+                    ));
                 }
             } else {
                 let del_res = RegDeleteValueW(hkey, val_name.as_ptr());
                 RegCloseKey(hkey);
                 if del_res != 0 && del_res != 2 {
-                    return Err(format!("Не удалось удалить значение из реестра (код {del_res})"));
+                    return Err(format!(
+                        "Не удалось удалить значение из реестра (код {del_res})"
+                    ));
                 }
             }
             Ok(())
@@ -111,8 +119,12 @@ mod xdg;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod win32 {
-    pub fn is_autostart_enabled() -> bool { false }
-    pub fn set_autostart_enabled(_enabled: bool) -> Result<(), String> { Ok(()) }
+    pub fn is_autostart_enabled() -> bool {
+        false
+    }
+    pub fn set_autostart_enabled(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]

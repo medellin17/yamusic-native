@@ -13,7 +13,11 @@ impl YandexToken {
     /// Маскированная версия токена для безопасного логирования и отображения в UI
     pub fn masked(&self) -> String {
         if self.token.len() > 10 {
-            format!("{}...{}", &self.token[..5], &self.token[self.token.len() - 4..])
+            format!(
+                "{}...{}",
+                &self.token[..5],
+                &self.token[self.token.len() - 4..]
+            )
         } else {
             "***".to_string()
         }
@@ -44,7 +48,7 @@ pub fn extract_token() -> Option<YandexToken> {
 /// Сканирует указанную директорию на наличие файлов *.ldb и *.log
 pub fn extract_token_from_dir(dir: &Path) -> Option<YandexToken> {
     let entries = std::fs::read_dir(dir).ok()?;
-    
+
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -66,7 +70,8 @@ pub fn extract_token_from_dir(dir: &Path) -> Option<YandexToken> {
 
     for file_path in files {
         if let Some(token) = extract_token_from_file(&file_path) {
-            let filename = file_path.file_name()
+            let filename = file_path
+                .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_default();
             return Some(YandexToken {
@@ -144,7 +149,10 @@ mod tests {
         let fake_payload = b"some prefix data {\"oauthToken\":\"y0__test_token_with_valid_length_1234567890abcdef_xyz\"} trailing data";
         let found = find_token_in_bytes(fake_payload);
         assert!(found.is_some());
-        assert_eq!(found.unwrap(), "y0__test_token_with_valid_length_1234567890abcdef_xyz");
+        assert_eq!(
+            found.unwrap(),
+            "y0__test_token_with_valid_length_1234567890abcdef_xyz"
+        );
     }
 
     #[test]

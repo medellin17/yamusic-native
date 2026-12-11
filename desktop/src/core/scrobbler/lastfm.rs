@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
 use md5::{Digest, Md5};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const DEFAULT_LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 pub const DEFAULT_LASTFM_AUTH_URL: &str = "https://www.last.fm/api/auth/";
@@ -120,12 +120,10 @@ impl LastFmClient {
         Self::check_error(&json_val)?;
 
         let token_data: TokenResponse = serde_json::from_value(json_val)?;
-        token_data
-            .token
-            .ok_or_else(|| ScrobbleError::Api {
-                code: 0,
-                message: "Last.fm did not return token".to_string(),
-            })
+        token_data.token.ok_or_else(|| ScrobbleError::Api {
+            code: 0,
+            message: "Last.fm did not return token".to_string(),
+        })
     }
 
     /// Генерирует Web URL для перехода пользователя в браузер
@@ -262,7 +260,10 @@ mod tests {
     fn test_lastfm_signature_calculation() {
         let mut params = BTreeMap::new();
         params.insert("method".to_string(), "auth.getSession".to_string());
-        params.insert("api_key".to_string(), "d6801734a77e016b25d5d6cde43540c2".to_string());
+        params.insert(
+            "api_key".to_string(),
+            "d6801734a77e016b25d5d6cde43540c2".to_string(),
+        );
         params.insert("token".to_string(), "mytoken123".to_string());
         params.insert("format".to_string(), "json".to_string()); // format должен игнорироваться
 

@@ -79,7 +79,10 @@ mod unix {
 
     /// Поднимает приёмник `show`/`ping`. `bind` выполняется до spawn потока,
     /// поэтому ошибка возвращается вызывающему, а блокировка не теряется.
-    pub fn serve(guard: &PrimaryGuard, cmd_tx: UnboundedSender<PlayerCommand>) -> Result<(), String> {
+    pub fn serve(
+        guard: &PrimaryGuard,
+        cmd_tx: UnboundedSender<PlayerCommand>,
+    ) -> Result<(), String> {
         let sock = guard.dir.join(SOCK_FILE);
         let _ = std::fs::remove_file(&sock);
         let listener =

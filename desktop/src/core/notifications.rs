@@ -92,7 +92,9 @@ mod linux {
 
     async fn send(summary: &str, body: &str, replace_id: u32) -> Result<u32, String> {
         let connection = CONNECTION
-            .get_or_try_init(|| async { zbus::Connection::session().await.map_err(|e| e.to_string()) })
+            .get_or_try_init(|| async {
+                zbus::Connection::session().await.map_err(|e| e.to_string())
+            })
             .await
             .map_err(|e| format!("session bus: {e}"))?;
 
@@ -190,8 +192,7 @@ mod tests {
 
     #[test]
     fn unknown_mode_falls_back_to_default() {
-        let mode: NotificationsMode =
-            serde_json::from_str("\"что-то\"").unwrap_or_default();
+        let mode: NotificationsMode = serde_json::from_str("\"что-то\"").unwrap_or_default();
         assert_eq!(mode, NotificationsMode::WhenFocusedOut);
     }
 }

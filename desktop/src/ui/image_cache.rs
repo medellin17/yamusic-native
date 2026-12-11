@@ -1,8 +1,8 @@
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 /// Результат декодирования изображения в рабочем пуле Tokio
 struct DecodedImage {

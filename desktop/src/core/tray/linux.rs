@@ -47,7 +47,10 @@ pub struct YaTray {
 }
 
 impl TrayService {
-    pub async fn new(cmd_tx: UnboundedSender<PlayerCommand>, can_hide: bool) -> Result<Self, String> {
+    pub async fn new(
+        cmd_tx: UnboundedSender<PlayerCommand>,
+        can_hide: bool,
+    ) -> Result<Self, String> {
         let present = watcher_present().await;
         let ready = Arc::new(AtomicBool::new(present));
         let tray = YaTray {
@@ -154,7 +157,8 @@ impl Tray for YaTray {
         } else {
             "Играть"
         };
-        let hide_is_useful = self.can_hide && matches!(window_control::detect(), Backend::Hyprland(_));
+        let hide_is_useful =
+            self.can_hide && matches!(window_control::detect(), Backend::Hyprland(_));
 
         vec![
             StandardItem {

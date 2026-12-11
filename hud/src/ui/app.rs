@@ -1,6 +1,8 @@
+use eframe::egui::{
+    self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2,
+};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::smtc::{SmtcCommand, SmtcEvent, TrackInfo};
 
@@ -12,7 +14,7 @@ pub struct HudApp {
     thumbnail_texture: Option<TextureHandle>,
     last_thumb_bytes: Option<Vec<u8>>,
     yandex_icon_texture: Option<TextureHandle>,
-    
+
     // Анимация раскрытия из центра
     anim_progress: f32, // 0.0 (свернут в иконку) .. 1.0 (полная карточка)
     last_hover_time: Instant,
@@ -25,10 +27,22 @@ fn ensure_tool_window() {
     unsafe {
         #[link(name = "user32")]
         extern "system" {
-            fn EnumThreadWindows(dw_thread_id: u32, lp_fn: unsafe extern "system" fn(isize, isize) -> i32, l_param: isize) -> i32;
+            fn EnumThreadWindows(
+                dw_thread_id: u32,
+                lp_fn: unsafe extern "system" fn(isize, isize) -> i32,
+                l_param: isize,
+            ) -> i32;
             fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
             fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-            fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+            fn SetWindowPos(
+                hwnd: isize,
+                insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
             fn CreateWindowExW(
                 dw_ex_style: u32,
                 lp_class_name: *const u16,
@@ -60,14 +74,27 @@ fn ensure_tool_window() {
             const SWP_FRAMECHANGED: u32 = 0x0020;
 
             // 1. Создаем скрытое фиктивное окно-владельца (Owner Window)
-            let static_class: [u16; 7] = [b's' as u16, b't' as u16, b'a' as u16, b't' as u16, b'i' as u16, b'c' as u16, 0];
+            let static_class: [u16; 7] = [
+                b's' as u16,
+                b't' as u16,
+                b'a' as u16,
+                b't' as u16,
+                b'i' as u16,
+                b'c' as u16,
+                0,
+            ];
             let dummy_owner = CreateWindowExW(
                 0,
                 static_class.as_ptr(),
                 std::ptr::null(),
                 0,
-                0, 0, 0, 0,
-                0, 0, 0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
                 std::ptr::null(),
             );
 
@@ -80,7 +107,15 @@ fn ensure_tool_window() {
             let updated_ex = (current_ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
 
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated_ex);
-            SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
 
             1
         }
@@ -116,7 +151,11 @@ impl HudApp {
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let pixels = rgba.as_flat_samples();
                 let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
-                self.yandex_icon_texture = Some(ctx.load_texture("yandex_icon", color_image, egui::TextureOptions::LINEAR));
+                self.yandex_icon_texture = Some(ctx.load_texture(
+                    "yandex_icon",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                ));
             }
         }
     }
@@ -134,8 +173,13 @@ impl HudApp {
                     let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let pixels = rgba.as_flat_samples();
-                    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
-                    self.thumbnail_texture = Some(ctx.load_texture("album_art", color_image, egui::TextureOptions::LINEAR));
+                    let color_image =
+                        egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+                    self.thumbnail_texture = Some(ctx.load_texture(
+                        "album_art",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
         } else {
@@ -215,250 +259,324 @@ impl eframe::App for HudApp {
         let card_rounding = Rounding::same(card_h / 2.0); // 26.0 px - идеальная капсула / pill
 
         // Симметричное раскрытие точно из центра в обе стороны
-        let card_rect = Rect::from_center_size(Pos2::new(center.x, center.y - 4.0), Vec2::new(card_w, card_h));
+        let card_rect = Rect::from_center_size(
+            Pos2::new(center.x, center.y - 4.0),
+            Vec2::new(card_w, card_h),
+        );
 
         // Отслеживание наведения мыши и перетаскивания (Drag)
         let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
         self.is_hovered = mouse_pos.map_or(false, |pos| card_rect.contains(pos));
 
-        if self.is_hovered && ctx.input(|i| i.pointer.primary_down() && i.pointer.delta().length() > 0.5) {
+        if self.is_hovered
+            && ctx.input(|i| i.pointer.primary_down() && i.pointer.delta().length() > 0.5)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
         // 4. Отрисовка Аутентичного Стекла (.craft-glass)
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
-            // Мягкая нейтральная глубинная тень (без жестких цветных подложек и без синей обводки!)
-            ui.painter().rect_filled(
-                card_rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
-                card_rounding,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 18),
-            );
-            ui.painter().rect_filled(
-                card_rect.translate(Vec2::new(0.0, 6.0)).expand(2.5),
-                card_rounding,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 12),
-            );
-
-            // Полупрозрачное молочное стекло: ~45-55% альфа (настоящая прозрачность unmultiplied, фон просвечивает!)
-            let glass_alpha = (108.0 + 28.0 * self.anim_progress) as u8;
-            let glass_bg = Color32::from_rgba_unmultiplied(252, 253, 255, glass_alpha);
-
-            // Тонкий деликатный контур стекла
-            let glass_border = Color32::from_rgba_unmultiplied(0, 0, 0, 24);
-
-            ui.painter().rect(
-                card_rect,
-                card_rounding,
-                glass_bg,
-                Stroke::new(1.0, glass_border),
-            );
-
-            // 5. Отрисовка содержимого с жестким клиппингом по границам капсулы
-            ui.set_clip_rect(card_rect);
-
-            if self.anim_progress < 0.25 {
-                // === СОСТОЯНИЕ ПОКОЯ: ИКОНКА ЯНДЕКС МУЗЫКИ ===
-                let icon_fade = (1.0 - self.anim_progress / 0.25).clamp(0.0, 1.0);
-                let icon_alpha_u8 = (icon_fade * 255.0) as u8;
-                let icon_size = Vec2::new(38.0, 38.0);
-                let icon_rect = Rect::from_center_size(card_rect.center(), icon_size);
-
-                if let Some(tex) = &self.yandex_icon_texture {
-                    ui.painter().image(
-                        tex.id(),
-                        icon_rect,
-                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha(icon_alpha_u8),
-                    );
-                } else {
-                    ui.painter().text(
-                        card_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "☀️",
-                        FontId::proportional(26.0),
-                        Color32::from_rgb(255, 204, 0),
-                    );
-                }
-
-                // Индикатор статуса воспроизведения (пилюля под иконкой)
-                let pill_center = Pos2::new(card_rect.center().x, card_rect.max.y + 5.5);
-                let pill_rect = Rect::from_center_size(pill_center, Vec2::new(14.0, 3.5));
-                let pill_color = if self.track.is_playing {
-                    Color32::from_rgb(255, 204, 0)
-                } else if self.has_session {
-                    Color32::from_rgba_unmultiplied(90, 95, 110, icon_alpha_u8.min(160))
-                } else {
-                    Color32::from_rgba_unmultiplied(160, 165, 180, icon_alpha_u8.min(100))
-                };
-                ui.painter().rect_filled(pill_rect, Rounding::same(2.0), pill_color);
-
-            } else {
-                // === РАЗВЕРНУТОЕ СОСТОЯНИЕ: СТЕКЛЯННАЯ КАРТОЧКА ===
-                // Плавное появление контента карточки (обложка + текст)
-                let text_alpha = ((self.anim_progress - 0.25) / 0.50).clamp(0.0, 1.0);
-                let text_alpha_u8 = (text_alpha * 255.0) as u8;
-
-                // Кнопки управления появляются ТОЛЬКО когда строка почти полностью развернулась (> 0.72)!
-                let btns_alpha = ((self.anim_progress - 0.72) / 0.28).clamp(0.0, 1.0);
-                let btns_alpha_u8 = (btns_alpha * 255.0) as u8;
-
-                // Внутренний паддинг: слева 14px (уход от закругления капсулы), справа 10px
-                let inner_rect = Rect::from_min_max(
-                    Pos2::new(card_rect.min.x + 14.0, card_rect.min.y + 6.0),
-                    Pos2::new(card_rect.max.x - 10.0, card_rect.max.y - 6.0),
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                // Мягкая нейтральная глубинная тень (без жестких цветных подложек и без синей обводки!)
+                ui.painter().rect_filled(
+                    card_rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
+                    card_rounding,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 18),
+                );
+                ui.painter().rect_filled(
+                    card_rect.translate(Vec2::new(0.0, 6.0)).expand(2.5),
+                    card_rounding,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 12),
                 );
 
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+                // Полупрозрачное молочное стекло: ~45-55% альфа (настоящая прозрачность unmultiplied, фон просвечивает!)
+                let glass_alpha = (108.0 + 28.0 * self.anim_progress) as u8;
+                let glass_bg = Color32::from_rgba_unmultiplied(252, 253, 255, glass_alpha);
 
-                        // --- Обложка трека (40x40 px) ---
-                        let cover_size = Vec2::new(40.0, 40.0);
-                        let (cover_rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
-                        
-                        if let Some(texture) = &self.thumbnail_texture {
-                            ui.painter().rect_filled(cover_rect, Rounding::same(9.0), Color32::from_rgb(220, 224, 235));
-                            ui.painter().image(
-                                texture.id(),
-                                cover_rect,
-                                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                                Color32::from_white_alpha(text_alpha_u8),
-                            );
-                        } else if let Some(tex) = &self.yandex_icon_texture {
-                            ui.painter().image(
-                                tex.id(),
-                                cover_rect,
-                                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                                Color32::from_white_alpha(text_alpha_u8),
-                            );
-                        } else {
-                            ui.painter().rect_filled(cover_rect, Rounding::same(9.0), Color32::from_rgb(255, 204, 0));
-                        }
+                // Тонкий деликатный контур стекла
+                let glass_border = Color32::from_rgba_unmultiplied(0, 0, 0, 24);
 
-                        // --- Текст трека и артиста (контрастный графитовый, сдвинут правее) ---
-                        ui.vertical(|ui| {
-                            ui.set_width(162.0);
-                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                ui.painter().rect(
+                    card_rect,
+                    card_rounding,
+                    glass_bg,
+                    Stroke::new(1.0, glass_border),
+                );
 
-                            if self.has_session && !self.track.title.is_empty() {
-                                let title = if self.track.title.chars().count() > 21 {
-                                    format!("{}...", self.track.title.chars().take(20).collect::<String>())
-                                } else {
-                                    self.track.title.clone()
-                                };
-                                ui.label(
-                                    egui::RichText::new(title)
-                                        .color(Color32::from_rgba_unmultiplied(18, 20, 26, text_alpha_u8))
-                                        .font(FontId::proportional(13.5))
-                                        .strong(),
+                // 5. Отрисовка содержимого с жестким клиппингом по границам капсулы
+                ui.set_clip_rect(card_rect);
+
+                if self.anim_progress < 0.25 {
+                    // === СОСТОЯНИЕ ПОКОЯ: ИКОНКА ЯНДЕКС МУЗЫКИ ===
+                    let icon_fade = (1.0 - self.anim_progress / 0.25).clamp(0.0, 1.0);
+                    let icon_alpha_u8 = (icon_fade * 255.0) as u8;
+                    let icon_size = Vec2::new(38.0, 38.0);
+                    let icon_rect = Rect::from_center_size(card_rect.center(), icon_size);
+
+                    if let Some(tex) = &self.yandex_icon_texture {
+                        ui.painter().image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::from_white_alpha(icon_alpha_u8),
+                        );
+                    } else {
+                        ui.painter().text(
+                            card_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "☀️",
+                            FontId::proportional(26.0),
+                            Color32::from_rgb(255, 204, 0),
+                        );
+                    }
+
+                    // Индикатор статуса воспроизведения (пилюля под иконкой)
+                    let pill_center = Pos2::new(card_rect.center().x, card_rect.max.y + 5.5);
+                    let pill_rect = Rect::from_center_size(pill_center, Vec2::new(14.0, 3.5));
+                    let pill_color = if self.track.is_playing {
+                        Color32::from_rgb(255, 204, 0)
+                    } else if self.has_session {
+                        Color32::from_rgba_unmultiplied(90, 95, 110, icon_alpha_u8.min(160))
+                    } else {
+                        Color32::from_rgba_unmultiplied(160, 165, 180, icon_alpha_u8.min(100))
+                    };
+                    ui.painter()
+                        .rect_filled(pill_rect, Rounding::same(2.0), pill_color);
+                } else {
+                    // === РАЗВЕРНУТОЕ СОСТОЯНИЕ: СТЕКЛЯННАЯ КАРТОЧКА ===
+                    // Плавное появление контента карточки (обложка + текст)
+                    let text_alpha = ((self.anim_progress - 0.25) / 0.50).clamp(0.0, 1.0);
+                    let text_alpha_u8 = (text_alpha * 255.0) as u8;
+
+                    // Кнопки управления появляются ТОЛЬКО когда строка почти полностью развернулась (> 0.72)!
+                    let btns_alpha = ((self.anim_progress - 0.72) / 0.28).clamp(0.0, 1.0);
+                    let btns_alpha_u8 = (btns_alpha * 255.0) as u8;
+
+                    // Внутренний паддинг: слева 14px (уход от закругления капсулы), справа 10px
+                    let inner_rect = Rect::from_min_max(
+                        Pos2::new(card_rect.min.x + 14.0, card_rect.min.y + 6.0),
+                        Pos2::new(card_rect.max.x - 10.0, card_rect.max.y - 6.0),
+                    );
+
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+
+                            // --- Обложка трека (40x40 px) ---
+                            let cover_size = Vec2::new(40.0, 40.0);
+                            let (cover_rect, _) =
+                                ui.allocate_exact_size(cover_size, Sense::hover());
+
+                            if let Some(texture) = &self.thumbnail_texture {
+                                ui.painter().rect_filled(
+                                    cover_rect,
+                                    Rounding::same(9.0),
+                                    Color32::from_rgb(220, 224, 235),
                                 );
-
-                                let artist = if self.track.artist.chars().count() > 25 {
-                                    format!("{}...", self.track.artist.chars().take(24).collect::<String>())
-                                } else {
-                                    self.track.artist.clone()
-                                };
-                                ui.label(
-                                    egui::RichText::new(artist)
-                                        .color(Color32::from_rgba_unmultiplied(95, 100, 115, text_alpha_u8))
-                                        .font(FontId::proportional(11.5)),
+                                ui.painter().image(
+                                    texture.id(),
+                                    cover_rect,
+                                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(text_alpha_u8),
+                                );
+                            } else if let Some(tex) = &self.yandex_icon_texture {
+                                ui.painter().image(
+                                    tex.id(),
+                                    cover_rect,
+                                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                    Color32::from_white_alpha(text_alpha_u8),
                                 );
                             } else {
-                                ui.label(
-                                    egui::RichText::new("Яндекс Музыка")
-                                        .color(Color32::from_rgba_unmultiplied(18, 20, 26, text_alpha_u8))
-                                        .font(FontId::proportional(13.5))
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new("Ожидание плеера...")
-                                        .color(Color32::from_rgba_unmultiplied(120, 125, 140, text_alpha_u8))
-                                        .font(FontId::proportional(11.5)),
+                                ui.painter().rect_filled(
+                                    cover_rect,
+                                    Rounding::same(9.0),
+                                    Color32::from_rgb(255, 204, 0),
                                 );
                             }
-                        });
 
-                        // --- Кнопки управления (только при развернутой строке btns_alpha > 0.05) ---
-                        if btns_alpha > 0.05 {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                            // --- Текст трека и артиста (контрастный графитовый, сдвинут правее) ---
+                            ui.vertical(|ui| {
+                                ui.set_width(162.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
 
-                                // Prev
-                                let prev_btn = egui::Button::new(
-                                    egui::RichText::new("⏮")
-                                        .size(14.0)
-                                        .color(Color32::from_rgba_unmultiplied(25, 28, 35, btns_alpha_u8)),
-                                )
-                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, (14.0 * btns_alpha) as u8))
-                                .rounding(Rounding::same(8.0))
-                                .min_size(Vec2::new(28.0, 28.0));
-                                if ui.add(prev_btn).clicked() {
-                                    let _ = self.cmd_tx.send(SmtcCommand::Previous);
-                                }
+                                if self.has_session && !self.track.title.is_empty() {
+                                    let title = if self.track.title.chars().count() > 21 {
+                                        format!(
+                                            "{}...",
+                                            self.track.title.chars().take(20).collect::<String>()
+                                        )
+                                    } else {
+                                        self.track.title.clone()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                18,
+                                                20,
+                                                26,
+                                                text_alpha_u8,
+                                            ))
+                                            .font(FontId::proportional(13.5))
+                                            .strong(),
+                                    );
 
-                                // Play/Pause (фирменный жёлтый Яндекс круг)
-                                let play_icon = if self.track.is_playing { "⏸" } else { "▶" };
-                                let yellow = Color32::from_rgba_unmultiplied(255, 204, 0, btns_alpha_u8);
-                                let play_btn = egui::Button::new(
-                                    egui::RichText::new(play_icon)
-                                        .size(15.0)
-                                        .color(Color32::from_black_alpha(btns_alpha_u8))
-                                        .strong(),
-                                )
-                                .fill(yellow)
-                                .rounding(Rounding::same(15.0))
-                                .min_size(Vec2::new(30.0, 30.0));
-                                if ui.add(play_btn).clicked() {
-                                    let _ = self.cmd_tx.send(SmtcCommand::TogglePlayPause);
-                                }
-
-                                // Next
-                                let next_btn = egui::Button::new(
-                                    egui::RichText::new("⏭")
-                                        .size(14.0)
-                                        .color(Color32::from_rgba_unmultiplied(25, 28, 35, btns_alpha_u8)),
-                                )
-                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, (14.0 * btns_alpha) as u8))
-                                .rounding(Rounding::same(8.0))
-                                .min_size(Vec2::new(28.0, 28.0));
-                                if ui.add(next_btn).clicked() {
-                                    let _ = self.cmd_tx.send(SmtcCommand::Next);
-                                }
-
-                                // ВЕКТОРНАЯ КНОПКА ЗАКРЫТИЯ (аккуратный крестик)
-                                let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                                let is_close_hover = close_resp.hovered();
-                                if is_close_hover {
-                                    ui.painter().circle_filled(
-                                        close_rect.center(),
-                                        10.0,
-                                        Color32::from_rgba_unmultiplied(0, 0, 0, (20.0 * btns_alpha) as u8),
+                                    let artist = if self.track.artist.chars().count() > 25 {
+                                        format!(
+                                            "{}...",
+                                            self.track.artist.chars().take(24).collect::<String>()
+                                        )
+                                    } else {
+                                        self.track.artist.clone()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(artist)
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                95,
+                                                100,
+                                                115,
+                                                text_alpha_u8,
+                                            ))
+                                            .font(FontId::proportional(11.5)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("Яндекс Музыка")
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                18,
+                                                20,
+                                                26,
+                                                text_alpha_u8,
+                                            ))
+                                            .font(FontId::proportional(13.5))
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Ожидание плеера...")
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                120,
+                                                125,
+                                                140,
+                                                text_alpha_u8,
+                                            ))
+                                            .font(FontId::proportional(11.5)),
                                     );
                                 }
-                                let cross_col = if is_close_hover {
-                                    Color32::from_rgba_unmultiplied(220, 40, 40, btns_alpha_u8)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(120, 125, 140, btns_alpha_u8)
-                                };
-                                let half = 3.5;
-                                let c = close_rect.center();
-                                ui.painter().line_segment(
-                                    [c + Vec2::new(-half, -half), c + Vec2::new(half, half)],
-                                    Stroke::new(1.6, cross_col),
-                                );
-                                ui.painter().line_segment(
-                                    [c + Vec2::new(-half, half), c + Vec2::new(half, -half)],
-                                    Stroke::new(1.6, cross_col),
-                                );
-                                if close_resp.on_hover_text("Закрыть HUD").clicked() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
                             });
-                        }
+
+                            // --- Кнопки управления (только при развернутой строке btns_alpha > 0.05) ---
+                            if btns_alpha > 0.05 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+
+                                    // Prev
+                                    let prev_btn = egui::Button::new(
+                                        egui::RichText::new("⏮").size(14.0).color(
+                                            Color32::from_rgba_unmultiplied(
+                                                25,
+                                                28,
+                                                35,
+                                                btns_alpha_u8,
+                                            ),
+                                        ),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        0,
+                                        0,
+                                        0,
+                                        (14.0 * btns_alpha) as u8,
+                                    ))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(28.0, 28.0));
+                                    if ui.add(prev_btn).clicked() {
+                                        let _ = self.cmd_tx.send(SmtcCommand::Previous);
+                                    }
+
+                                    // Play/Pause (фирменный жёлтый Яндекс круг)
+                                    let play_icon =
+                                        if self.track.is_playing { "⏸" } else { "▶" };
+                                    let yellow =
+                                        Color32::from_rgba_unmultiplied(255, 204, 0, btns_alpha_u8);
+                                    let play_btn = egui::Button::new(
+                                        egui::RichText::new(play_icon)
+                                            .size(15.0)
+                                            .color(Color32::from_black_alpha(btns_alpha_u8))
+                                            .strong(),
+                                    )
+                                    .fill(yellow)
+                                    .rounding(Rounding::same(15.0))
+                                    .min_size(Vec2::new(30.0, 30.0));
+                                    if ui.add(play_btn).clicked() {
+                                        let _ = self.cmd_tx.send(SmtcCommand::TogglePlayPause);
+                                    }
+
+                                    // Next
+                                    let next_btn = egui::Button::new(
+                                        egui::RichText::new("⏭").size(14.0).color(
+                                            Color32::from_rgba_unmultiplied(
+                                                25,
+                                                28,
+                                                35,
+                                                btns_alpha_u8,
+                                            ),
+                                        ),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        0,
+                                        0,
+                                        0,
+                                        (14.0 * btns_alpha) as u8,
+                                    ))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(28.0, 28.0));
+                                    if ui.add(next_btn).clicked() {
+                                        let _ = self.cmd_tx.send(SmtcCommand::Next);
+                                    }
+
+                                    // ВЕКТОРНАЯ КНОПКА ЗАКРЫТИЯ (аккуратный крестик)
+                                    let (close_rect, close_resp) = ui
+                                        .allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                                    let is_close_hover = close_resp.hovered();
+                                    if is_close_hover {
+                                        ui.painter().circle_filled(
+                                            close_rect.center(),
+                                            10.0,
+                                            Color32::from_rgba_unmultiplied(
+                                                0,
+                                                0,
+                                                0,
+                                                (20.0 * btns_alpha) as u8,
+                                            ),
+                                        );
+                                    }
+                                    let cross_col = if is_close_hover {
+                                        Color32::from_rgba_unmultiplied(220, 40, 40, btns_alpha_u8)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(
+                                            120,
+                                            125,
+                                            140,
+                                            btns_alpha_u8,
+                                        )
+                                    };
+                                    let half = 3.5;
+                                    let c = close_rect.center();
+                                    ui.painter().line_segment(
+                                        [c + Vec2::new(-half, -half), c + Vec2::new(half, half)],
+                                        Stroke::new(1.6, cross_col),
+                                    );
+                                    ui.painter().line_segment(
+                                        [c + Vec2::new(-half, half), c + Vec2::new(half, -half)],
+                                        Stroke::new(1.6, cross_col),
+                                    );
+                                    if close_resp.on_hover_text("Закрыть HUD").clicked() {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                });
+                            }
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
     }
 }
-

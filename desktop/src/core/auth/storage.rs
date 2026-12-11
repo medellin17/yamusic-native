@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
 
 pub const OFFICIAL_DESKTOP_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
 
@@ -13,7 +13,11 @@ pub struct StoredAuth {
 impl StoredAuth {
     pub fn masked(&self) -> String {
         if self.token.len() > 10 {
-            format!("{}...{}", &self.token[..5], &self.token[self.token.len() - 4..])
+            format!(
+                "{}...{}",
+                &self.token[..5],
+                &self.token[self.token.len() - 4..]
+            )
         } else {
             "***".to_string()
         }

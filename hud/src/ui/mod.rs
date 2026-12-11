@@ -1,10 +1,10 @@
 pub mod app;
 
-use std::sync::mpsc::{Receiver, Sender};
 use eframe::egui::Vec2;
+use std::sync::mpsc::{Receiver, Sender};
 
-use app::HudApp;
 use crate::smtc::{SmtcCommand, SmtcEvent};
+use app::HudApp;
 
 pub fn run_gui(event_rx: Receiver<SmtcEvent>, cmd_tx: Sender<SmtcCommand>) -> eframe::Result {
     let mut options = eframe::NativeOptions {
