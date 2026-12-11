@@ -162,6 +162,32 @@ struct NavSnapshot {
     search_results: Option<SearchResult>,
 }
 
+/// Накопленный результат контекстного меню трека. Меню навешивается на фон строки
+/// и на её дочерние кнопки, поэтому результаты объединяются.
+#[derive(Default)]
+struct TrackMenuResult {
+    like: bool,
+    album: Option<u64>,
+    artist: Option<u64>,
+    remove_queue: Option<usize>,
+}
+
+impl TrackMenuResult {
+    fn merge(&mut self, menu: (bool, Option<u64>, Option<u64>, Option<usize>)) {
+        let (like, album, artist, remove_queue) = menu;
+        self.like |= like;
+        if album.is_some() {
+            self.album = album;
+        }
+        if artist.is_some() {
+            self.artist = artist;
+        }
+        if remove_queue.is_some() {
+            self.remove_queue = remove_queue;
+        }
+    }
+}
+
 /// Можно ли спрятать окно так, чтобы пользователь смог его вернуть.
 fn can_hide_to_tray() -> bool {
     #[cfg(target_os = "linux")]
@@ -1037,7 +1063,7 @@ impl DesktopApp {
             } else {
                 "Добавить в «Мне нравится»"
             })
-            .clicked();
+            .clicked_by(egui::PointerButton::Primary);
         (clicked, hovered)
     }
 
@@ -1206,12 +1232,12 @@ impl DesktopApp {
     fn render_downloaded_badge(ui: &mut egui::Ui, size: f32) -> (bool, bool) {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
         let hovered = resp.hovered();
-        let clicked = resp.clicked();
+        let clicked = resp.clicked_by(egui::PointerButton::Primary);
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let resp = resp.on_hover_text("✓ Трек скачан на этот компьютер (кликните, чтобы показать в папке)");
-        let clicked = clicked || resp.clicked();
+        let clicked = clicked || resp.clicked_by(egui::PointerButton::Primary);
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
@@ -1308,6 +1334,8 @@ impl DesktopApp {
     /// Рендерит список исполнителей трека (включая `decomposed` / `feat.`), где каждый исполнитель — отдельная кликабельная ссылка.
     /// Если исполнителей слишком много для ширины колонки (например, 9 артистов в `KONSTRUKT`),
     /// выводит помещающихся исполнителей без наложения и компактную кнопку `+N` с выпадающим списком всех артистов.
+    /// Возвращает `(кликнутый id, был клик, было наведение, ответы виджетов)`:
+    /// ответы нужны вызывающему, чтобы навесить на ссылки контекстное меню строки.
     fn render_artist_links(
         ui: &mut egui::Ui,
         track: Option<&crate::core::api::models::Track>,
@@ -1315,10 +1343,11 @@ impl DesktopApp {
         size: Vec2,
         font_size: f32,
         fixed_width: bool,
-    ) -> (Option<u64>, bool, bool) {
+    ) -> (Option<u64>, bool, bool, Vec<egui::Response>) {
         let mut clicked_artist_id = None;
         let mut any_clicked = false;
         let mut any_hovered = false;
+        let mut responses: Vec<egui::Response> = Vec::new();
         let resolved = track.map(|t| t.resolved_artists()).unwrap_or_default();
 
         let mut render_items = |ui: &mut egui::Ui| {
@@ -1400,9 +1429,10 @@ impl DesktopApp {
                         any_hovered = true;
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    responses.push(resp.clone());
                     if resp
                         .on_hover_text(format!("Перейти к исполнителю: {}", artist_name))
-                        .clicked()
+                        .clicked_by(egui::PointerButton::Primary)
                     {
                         clicked_artist_id = *artist_id;
                         any_clicked = true;
@@ -1477,7 +1507,7 @@ impl DesktopApp {
             render_items(ui);
         }
 
-        (clicked_artist_id, any_clicked, any_hovered)
+        (clicked_artist_id, any_clicked, any_hovered, responses)
     }
 
     /// Сетка карточек плейлистов. Возвращает (kind, owner_uid) открытого плейлиста:
@@ -1564,7 +1594,8 @@ impl DesktopApp {
         open_playlist
     }
 
-    /// Отрисовывает унифицированное контекстное меню для любого трека (ПКМ)
+    /// Отрисовывает унифицированное контекстное меню для любого трека (ПКМ).
+    /// Возвращает `(лайк, альбом, исполнитель, индекс удаления из очереди)`.
     fn render_track_context_menu(
         &mut self,
         ui: &mut egui::Ui,
@@ -1572,9 +1603,10 @@ impl DesktopApp {
         is_liked: bool,
         extra_remove_queue: Option<usize>,
         playlist_kind_context: Option<u64>,
-    ) -> (bool, Option<u64>, Option<usize>) {
+    ) -> (bool, Option<u64>, Option<u64>, Option<usize>) {
         let mut like_clicked = false;
         let mut open_album = None;
+        let mut open_artist = None;
         let mut remove_queue_idx = None;
 
         let ctx_track = track.clone();
@@ -1728,6 +1760,43 @@ impl DesktopApp {
             }
         }
 
+        // Переход к исполнителю: один артист — обычный пункт, несколько — подменю
+        // (составные вида «А & Б» разворачиваются в отдельных исполнителей).
+        let resolved_artists = ctx_track.resolved_artists();
+        let clickable_artists: Vec<(&str, u64)> = resolved_artists
+            .iter()
+            .filter_map(|(name, id)| id.map(|id| (name.as_str(), id)))
+            .collect();
+        match clickable_artists.as_slice() {
+            [] => {}
+            [(_, artist_id)] => {
+                if ui.button("🎤  Перейти к исполнителю").clicked() {
+                    open_artist = Some(*artist_id);
+                    ui.close_menu();
+                }
+            }
+            _ => {
+                ui.menu_button("🎤  Перейти к исполнителю ▶", |ui| {
+                    ui.set_min_width(200.0);
+                    for (idx, (name, artist_id)) in clickable_artists.iter().enumerate() {
+                        ui.push_id(("menu_artist", idx, artist_id), |ui| {
+                            if ui
+                                .add(egui::Button::new(
+                                    egui::RichText::new(*name)
+                                        .font(FontId::proportional(13.5))
+                                        .color(Color32::WHITE),
+                                ))
+                                .clicked()
+                            {
+                                open_artist = Some(*artist_id);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
         let is_dl = crate::core::config::is_track_downloaded(&ctx_track);
         if is_dl {
             let file_path = crate::core::config::get_downloads_dir().join(crate::core::config::get_track_filename(&ctx_track));
@@ -1760,11 +1829,38 @@ impl DesktopApp {
             }
         }
 
-        (like_clicked, open_album, remove_queue_idx)
+        (like_clicked, open_album, open_artist, remove_queue_idx)
+    }
+
+    /// Навешивает контекстное меню трека на конкретный виджет строки (фон или дочернюю кнопку)
+    /// и накапливает результат в `out`.
+    ///
+    /// Меню нужно вешать на фон строки и на каждую дочернюю кнопку отдельно: фон
+    /// регистрируется первым (см. `render_track_row`), поэтому поверх дочерних виджетов
+    /// он не «наведён» и его `Response::context_menu` там не сработает.
+    fn attach_track_menu(
+        &mut self,
+        resp: &egui::Response,
+        track: &Track,
+        is_liked: bool,
+        extra_remove_queue: Option<usize>,
+        playlist_kind_context: Option<u64>,
+        out: &mut TrackMenuResult,
+    ) {
+        resp.context_menu(|ui| {
+            out.merge(self.render_track_context_menu(
+                ui,
+                track,
+                is_liked,
+                extra_remove_queue,
+                playlist_kind_context,
+            ));
+        });
     }
 
     /// Единый рендер строки трека для всех таблиц (Коллекция, Плейлисты, Альбом, Топ артиста, Все треки артиста).
-    /// Изолирует `egui::Id` каждой строки и не перекрывает дочерние кнопки (лайк, артисты, альбом) внешним `interact`.
+    /// Зона клика строки регистрируется ДО содержимого (см. `begin_album_card_click`),
+    /// поэтому дочерние кнопки (исполнители, лайк, альбом) получают клик и наведение.
     fn render_track_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1799,10 +1895,22 @@ impl DesktopApp {
                 .rounding(Rounding::same(6.0))
                 .inner_margin(egui::Margin::symmetric(8.0, 5.0));
 
+            // Зона клика по строке регистрируется ДО содержимого: в egui клик и наведение
+            // достаются последнему зарегистрированному виджету, поэтому фон, добавленный
+            // после кнопок, перехватывал бы клики по исполнителям, сердцу, альбому
+            // (тот же капкан задокументирован в `begin_album_card_click`).
+            let content_h = if show_cover { 30.0 } else { 28.0 };
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(ui.available_width(), content_h + 10.0),
+            );
+            let row_resp = ui.interact(row_rect, ui.id().with("row_click"), Sense::click());
+
             let mut sub_clicked = false;
             let mut sub_hovered = false;
+            let mut menu_res = TrackMenuResult::default();
 
-            let resp = frame.show(ui, |ui| {
+            let _ = frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // 1. Номер трека / индикатор воспроизведения (кликабелен для запуска трека)
                     let num_text = if is_current && self.is_playing {
@@ -1813,7 +1921,10 @@ impl DesktopApp {
                     let num_btn = egui::Button::new(num_text)
                         .fill(Color32::TRANSPARENT)
                         .frame(false);
-                    if ui.add_sized(Vec2::new(26.0, 28.0), num_btn).clicked() {
+                    if ui
+                        .add_sized(Vec2::new(26.0, 28.0), num_btn)
+                        .clicked_by(egui::PointerButton::Primary)
+                    {
                         play_clicked = true;
                     }
 
@@ -1840,12 +1951,16 @@ impl DesktopApp {
                             );
                         }
                         let (_, cov_resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+                        self.attach_track_menu(&cov_resp, track, is_liked, None, playlist_kind_context, &mut menu_res);
                         if let Some(alb_id) = track.albums.first().and_then(|a| a.id_u64()) {
                             if cov_resp.hovered() {
                                 sub_hovered = true;
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if cov_resp.on_hover_text("Открыть альбом").clicked() {
+                            if cov_resp
+                                .on_hover_text("Открыть альбом")
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
                                 open_album = Some(alb_id);
                                 sub_clicked = true;
                             }
@@ -1876,9 +1991,10 @@ impl DesktopApp {
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if title_resp.clicked() {
+                    if title_resp.clicked_by(egui::PointerButton::Primary) {
                         play_clicked = true;
                     }
+                    self.attach_track_menu(&title_resp, track, is_liked, None, playlist_kind_context, &mut menu_res);
 
                     if is_exp {
                         ui.add_space(2.0);
@@ -1887,7 +2003,7 @@ impl DesktopApp {
                     }
 
                     // 4. Исполнители (индивидуальные ссылки + выпадающее меню `+N`, если их много)
-                    let (clicked_art_id, art_clicked, art_hovered) = Self::render_artist_links(
+                    let (clicked_art_id, art_clicked, art_hovered, art_responses) = Self::render_artist_links(
                         ui,
                         Some(track),
                         &track.artist_names(),
@@ -1901,6 +2017,9 @@ impl DesktopApp {
                     if art_clicked {
                         open_artist = clicked_art_id;
                         sub_clicked = true;
+                    }
+                    for art_resp in &art_responses {
+                        self.attach_track_menu(art_resp, track, is_liked, None, playlist_kind_context, &mut menu_res);
                     }
 
                     // 5. Альбом (опционально)
@@ -1919,12 +2038,16 @@ impl DesktopApp {
                         .frame(false)
                         .truncate();
                         let alb_resp = ui.add_sized(Vec2::new(145.0, 28.0), alb_btn);
+                        self.attach_track_menu(&alb_resp, track, is_liked, None, playlist_kind_context, &mut menu_res);
                         if let Some(alb_id) = track.albums.first().and_then(|a| a.id_u64()) {
                             if alb_resp.hovered() {
                                 sub_hovered = true;
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if alb_resp.on_hover_text("Перейти к альбому").clicked() {
+                            if alb_resp
+                                .on_hover_text("Перейти к альбому")
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
                                 open_album = Some(alb_id);
                                 sub_clicked = true;
                             }
@@ -1971,7 +2094,7 @@ impl DesktopApp {
                         if q_resp.hovered() {
                             sub_hovered = true;
                         }
-                        if q_resp.clicked() {
+                        if q_resp.clicked_by(egui::PointerButton::Primary) {
                             let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueLast(track.clone()));
                             sub_clicked = true;
                         }
@@ -1991,20 +2114,24 @@ impl DesktopApp {
                 });
             });
 
-            // Контекстное меню ПКМ по строке трека
-            resp.response.context_menu(|ui| {
-                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None, playlist_kind_context);
-                if lc {
-                    like_clicked = true;
-                }
-                if oa.is_some() {
-                    open_album = oa;
-                }
-            });
+            // ПКМ по строке: меню на фоне (свободные места) и на широких дочерних
+            // кнопках — поверх кнопки фон не «наведён», и его меню там не откроется.
+            self.attach_track_menu(&row_resp, track, is_liked, None, playlist_kind_context, &mut menu_res);
+
+            if menu_res.like {
+                like_clicked = true;
+            }
+            if menu_res.album.is_some() {
+                open_album = menu_res.album;
+            }
+            if menu_res.artist.is_some() {
+                open_artist = menu_res.artist;
+            }
 
             // Клик по свободному месту строки (вне кнопок лайка/артиста/альбома) также запускает трек
-            let row_interact = resp.response.interact(Sense::click());
-            let bg_clicked = !sub_clicked && !sub_hovered && row_interact.clicked();
+            let bg_clicked = !sub_clicked
+                && !sub_hovered
+                && row_resp.clicked_by(egui::PointerButton::Primary);
 
             if !self.suppress_row_clicks && !sub_clicked && (play_clicked || bg_clicked) {
                 play_clicked = true;
@@ -2053,10 +2180,19 @@ impl DesktopApp {
                 .rounding(Rounding::same(6.0))
                 .inner_margin(egui::Margin::symmetric(8.0, 5.0));
 
+            // Зона клика строки регистрируется ДО содержимого (см. `begin_album_card_click`),
+            // иначе строка перехватывает клики по исполнителям/сердцу/альбому.
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(ui.available_width(), 40.0),
+            );
+            let row_resp = ui.interact(row_rect, ui.id().with("row_click"), Sense::click());
+
             let mut sub_clicked = false;
             let mut sub_hovered = false;
+            let mut menu_res = TrackMenuResult::default();
 
-            let resp = frame.show(ui, |ui| {
+            let _ = frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // 1. Позиция в чарте (1..100) с динамикой (▲, ▼, ―, ★)
                     let (prog_icon, prog_color, prog_tip) = match progress {
@@ -2086,7 +2222,10 @@ impl DesktopApp {
                             )
                             .fill(Color32::TRANSPARENT)
                             .frame(false);
-                            if ui.add_sized(Vec2::new(26.0, 28.0), play_icon_btn).clicked() {
+                            if ui
+                                .add_sized(Vec2::new(26.0, 28.0), play_icon_btn)
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
                                 play_clicked = true;
                             }
                         } else {
@@ -2097,7 +2236,10 @@ impl DesktopApp {
                             let num_btn = egui::Button::new(pos_text)
                                 .fill(Color32::TRANSPARENT)
                                 .frame(false);
-                            if ui.add_sized(Vec2::new(26.0, 28.0), num_btn).clicked() {
+                            if ui
+                                .add_sized(Vec2::new(26.0, 28.0), num_btn)
+                                .clicked_by(egui::PointerButton::Primary)
+                            {
                                 play_clicked = true;
                             }
                         }
@@ -2138,12 +2280,16 @@ impl DesktopApp {
                         );
                     }
                     let (_, cov_resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+                    self.attach_track_menu(&cov_resp, track, is_liked, None, None, &mut menu_res);
                     if let Some(alb_id) = track.albums.first().and_then(|a| a.id_u64()) {
                         if cov_resp.hovered() {
                             sub_hovered = true;
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if cov_resp.on_hover_text("Открыть альбом").clicked() {
+                        if cov_resp
+                            .on_hover_text("Открыть альбом")
+                            .clicked_by(egui::PointerButton::Primary)
+                        {
                             open_album = Some(alb_id);
                             sub_clicked = true;
                         }
@@ -2173,9 +2319,10 @@ impl DesktopApp {
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if title_resp.clicked() {
+                    if title_resp.clicked_by(egui::PointerButton::Primary) {
                         play_clicked = true;
                     }
+                    self.attach_track_menu(&title_resp, track, is_liked, None, None, &mut menu_res);
 
                     if is_exp {
                         ui.add_space(2.0);
@@ -2184,7 +2331,7 @@ impl DesktopApp {
                     }
 
                     // 4. Исполнители (индивидуальные ссылки)
-                    let (clicked_art_id, art_clicked, art_hovered) = Self::render_artist_links(
+                    let (clicked_art_id, art_clicked, art_hovered, art_responses) = Self::render_artist_links(
                         ui,
                         Some(track),
                         &track.artist_names(),
@@ -2198,6 +2345,9 @@ impl DesktopApp {
                     if art_clicked {
                         open_artist = clicked_art_id;
                         sub_clicked = true;
+                    }
+                    for art_resp in &art_responses {
+                        self.attach_track_menu(art_resp, track, is_liked, None, None, &mut menu_res);
                     }
 
                     // 5. Слушатели за день (если есть) или название альбома
@@ -2263,7 +2413,7 @@ impl DesktopApp {
                         if q_resp.hovered() {
                             sub_hovered = true;
                         }
-                        if q_resp.clicked() {
+                        if q_resp.clicked_by(egui::PointerButton::Primary) {
                             let _ = self.player_cmd_tx.send(PlayerCommand::EnqueueLast(track.clone()));
                             sub_clicked = true;
                         }
@@ -2283,20 +2433,24 @@ impl DesktopApp {
                 });
             });
 
-            // Контекстное меню ПКМ по строке трека чарта
-            resp.response.context_menu(|ui| {
-                let (lc, oa, _) = self.render_track_context_menu(ui, track, is_liked, None, None);
-                if lc {
-                    like_clicked = true;
-                }
-                if oa.is_some() {
-                    open_album = oa;
-                }
-            });
+            // ПКМ по строке: меню на фоне (свободные места) и на широких дочерних
+            // кнопках — поверх кнопки фон не «наведён», и его меню там не откроется.
+            self.attach_track_menu(&row_resp, track, is_liked, None, None, &mut menu_res);
+
+            if menu_res.like {
+                like_clicked = true;
+            }
+            if menu_res.album.is_some() {
+                open_album = menu_res.album;
+            }
+            if menu_res.artist.is_some() {
+                open_artist = menu_res.artist;
+            }
 
             // Клик по всей строке
-            let row_interact = resp.response.interact(Sense::click());
-            let bg_clicked = !sub_clicked && !sub_hovered && row_interact.clicked();
+            let bg_clicked = !sub_clicked
+                && !sub_hovered
+                && row_resp.clicked_by(egui::PointerButton::Primary);
 
             if !self.suppress_row_clicks && !sub_clicked && (play_clicked || bg_clicked) {
                 play_clicked = true;
@@ -3277,12 +3431,15 @@ impl eframe::App for DesktopApp {
                             let tr = track.clone();
                             let is_liked = self.liked_track_ids.contains(&tr.id_string());
                             cover_resp.context_menu(|ui| {
-                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
+                                let (lc, oa, ar, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                 if lc {
                                     let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                 }
                                 if oa.is_some() {
                                     open_player_album = oa;
+                                }
+                                if ar.is_some() {
+                                    open_player_artist = ar;
                                 }
                             });
                         }
@@ -3312,12 +3469,15 @@ impl eframe::App for DesktopApp {
                                     let tr = track.clone();
                                     let is_liked = self.liked_track_ids.contains(&tr.id_string());
                                     title_resp.context_menu(|ui| {
-                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
+                                        let (lc, oa, ar, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
                                         if lc {
                                             let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
                                         }
                                         if oa.is_some() {
                                             open_player_album = oa;
+                                        }
+                                        if ar.is_some() {
+                                            open_player_artist = ar;
                                         }
                                     });
                                 }
@@ -3403,7 +3563,7 @@ impl eframe::App for DesktopApp {
                             });
 
                             ui.horizontal(|ui| {
-                                let (clicked_art_id, _, _) = Self::render_artist_links(
+                                let (clicked_art_id, _, _, _) = Self::render_artist_links(
                                     ui,
                                     self.current_track.as_ref(),
                                     &self.current_artist,
@@ -7754,7 +7914,29 @@ impl DesktopApp {
                                         .rounding(Rounding::same(6.0))
                                         .inner_margin(egui::Margin::symmetric(6.0, 4.0));
                                     let mut prev_row_btn_clicked = false;
-                                    let row_resp = row_frame.show(ui, |ui| {
+                                    let mut menu_res = TrackMenuResult::default();
+
+                                    // Зона клика строки — до содержимого: иначе фон перехватывает
+                                    // клик у кнопки «▶» (см. `begin_album_card_click`).
+                                    let row_rect = Rect::from_min_size(
+                                        ui.cursor().min,
+                                        Vec2::new(ui.available_width(), 42.0),
+                                    );
+                                    let row_click = ui.interact(
+                                        row_rect,
+                                        ui.id().with("row_click"),
+                                        Sense::click(),
+                                    );
+                                    self.attach_track_menu(
+                                        &row_click,
+                                        &tr,
+                                        is_liked,
+                                        None,
+                                        None,
+                                        &mut menu_res,
+                                    );
+
+                                    let _row_resp = row_frame.show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             // Номер в плейлисте
                                             ui.add_sized(
@@ -7822,33 +8004,37 @@ impl DesktopApp {
                                                 )
                                                 .fill(Color32::TRANSPARENT)
                                                 .frame(false);
-                                                if ui.add(play_btn).on_hover_text("Перейти к этому треку").clicked() {
+                                                let play_resp = ui.add(play_btn).on_hover_text("Перейти к этому треку");
+                                                if play_resp.clicked_by(egui::PointerButton::Primary) {
                                                     play_prev_idx = Some(idx);
                                                     prev_row_btn_clicked = true;
                                                 }
+                                                self.attach_track_menu(&play_resp, &tr, is_liked, None, None, &mut menu_res);
                                             });
                                         });
                                     });
 
                                     // Клик ЛКМ по строке предыдущего трека также запускает его
-                                    if !prev_row_btn_clicked && row_resp.response.interact(egui::Sense::click()).clicked() {
+                                    if !prev_row_btn_clicked
+                                        && row_click.clicked_by(egui::PointerButton::Primary)
+                                    {
                                         play_prev_idx = Some(idx);
                                     }
 
-                                    row_resp.response.context_menu(|ui| {
-                                        let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
-                                        if lc {
-                                            let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                    if menu_res.like {
+                                        let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                    }
+                                    if menu_res.album.is_some() {
+                                        self.selected_album = None;
+                                        self.collection_subtab = CollectionSubTab::Albums;
+                                        if let Some(alb_id) = menu_res.album {
+                                            self.is_loading_details = true;
+                                            let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
                                         }
-                                        if oa.is_some() {
-                                            self.selected_album = None;
-                                            self.collection_subtab = CollectionSubTab::Albums;
-                                            if let Some(alb_id) = oa {
-                                                self.is_loading_details = true;
-                                                let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
-                                            }
-                                        }
-                                    });
+                                    }
+                                    if let Some(art_id) = menu_res.artist {
+                                        self.open_artist(art_id);
+                                    }
                                 });
                             }
 
@@ -7999,7 +8185,29 @@ impl DesktopApp {
                                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 6))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(egui::Margin::symmetric(6.0, 5.0));
-                                            let row_resp = row_frame.show(ui, |ui| {
+                                            let mut menu_res = TrackMenuResult::default();
+
+                                            // Зона клика строки — до содержимого: иначе фон перехватывает
+                                            // клики у кнопок «✕» и «▶» (см. `begin_album_card_click`).
+                                            let row_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(ui.available_width(), row_height),
+                                            );
+                                            let row_click = ui.interact(
+                                                row_rect,
+                                                ui.id().with("row_click"),
+                                                Sense::click(),
+                                            );
+                                            self.attach_track_menu(
+                                                &row_click,
+                                                &tr,
+                                                is_liked,
+                                                Some(idx),
+                                                None,
+                                                &mut menu_res,
+                                            );
+
+                                            let _row_resp = row_frame.show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         // Индекс
                                                         ui.add_sized(
@@ -8068,10 +8276,12 @@ impl DesktopApp {
                                                             )
                                                             .fill(Color32::TRANSPARENT)
                                                             .frame(false);
-                                                            if ui.add(del_btn).on_hover_text("Удалить из очереди").clicked() {
+                                                            let del_resp = ui.add(del_btn).on_hover_text("Удалить из очереди");
+                                                            if del_resp.clicked_by(egui::PointerButton::Primary) {
                                                                 remove_queue_idx = Some(idx);
                                                                 btn_clicked = true;
                                                             }
+                                                            self.attach_track_menu(&del_resp, &tr, is_liked, Some(idx), None, &mut menu_res);
 
                                                             let play_btn = egui::Button::new(
                                                                 egui::RichText::new("▶")
@@ -8080,36 +8290,40 @@ impl DesktopApp {
                                                             )
                                                             .fill(Color32::TRANSPARENT)
                                                             .frame(false);
-                                                            if ui.add(play_btn).on_hover_text("Включить прямо сейчас").clicked() {
+                                                            let play_resp = ui.add(play_btn).on_hover_text("Включить прямо сейчас");
+                                                            if play_resp.clicked_by(egui::PointerButton::Primary) {
                                                                 play_queue_idx = Some(idx);
                                                                 btn_clicked = true;
                                                             }
+                                                            self.attach_track_menu(&play_resp, &tr, is_liked, Some(idx), None, &mut menu_res);
                                                         });
                                                     });
                                                 });
 
                                             // Клик по строке очереди (ЛКМ) включает трек
-                                            if !btn_clicked && row_resp.response.interact(egui::Sense::click()).clicked() {
+                                            if !btn_clicked
+                                                && row_click.clicked_by(egui::PointerButton::Primary)
+                                            {
                                                 play_queue_idx = Some(idx);
                                             }
 
-                                            row_resp.response.context_menu(|ui| {
-                                                let (lc, oa, rq) = self.render_track_context_menu(ui, &tr, is_liked, Some(idx), None);
-                                                if lc {
-                                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                            if menu_res.like {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                            }
+                                            if menu_res.album.is_some() {
+                                                self.selected_album = None;
+                                                self.collection_subtab = CollectionSubTab::Albums;
+                                                if let Some(alb_id) = menu_res.album {
+                                                    self.is_loading_details = true;
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
                                                 }
-                                                if oa.is_some() {
-                                                    self.selected_album = None;
-                                                    self.collection_subtab = CollectionSubTab::Albums;
-                                                    if let Some(alb_id) = oa {
-                                                        self.is_loading_details = true;
-                                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
-                                                    }
-                                                }
-                                                if rq.is_some() {
-                                                    remove_queue_idx = rq;
-                                                }
-                                            });
+                                            }
+                                            if let Some(art_id) = menu_res.artist {
+                                                self.open_artist(art_id);
+                                            }
+                                            if menu_res.remove_queue.is_some() {
+                                                remove_queue_idx = menu_res.remove_queue;
+                                            }
                                         });
                                     }
                                 });
@@ -8182,7 +8396,29 @@ impl DesktopApp {
                                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 5))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(egui::Margin::symmetric(6.0, 5.0));
-                                            let row_resp = row_frame.show(ui, |ui| {
+                                            let mut menu_res = TrackMenuResult::default();
+
+                                            // Зона клика строки — до содержимого: иначе фон перехватывает
+                                            // клики у кнопок «➕» и «▶» (см. `begin_album_card_click`).
+                                            let row_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(ui.available_width(), row_height),
+                                            );
+                                            let row_click = ui.interact(
+                                                row_rect,
+                                                ui.id().with("row_click"),
+                                                Sense::click(),
+                                            );
+                                            self.attach_track_menu(
+                                                &row_click,
+                                                &tr,
+                                                is_liked,
+                                                None,
+                                                None,
+                                                &mut menu_res,
+                                            );
+
+                                            let _row_resp = row_frame.show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         // Обложка (26x26)
                                                         let cov_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(26.0, 26.0));
@@ -8241,10 +8477,12 @@ impl DesktopApp {
                                                             )
                                                             .fill(Color32::TRANSPARENT)
                                                             .frame(false);
-                                                            if ui.add(q_add_btn).on_hover_text("Добавить в очередь").clicked() {
+                                                            let q_add_resp = ui.add(q_add_btn).on_hover_text("Добавить в очередь");
+                                                            if q_add_resp.clicked_by(egui::PointerButton::Primary) {
                                                                 enqueue_from_history = Some(tr.clone());
                                                                 hist_btn_clicked = true;
                                                             }
+                                                            self.attach_track_menu(&q_add_resp, &tr, is_liked, None, None, &mut menu_res);
 
                                                             let play_btn = egui::Button::new(
                                                                 egui::RichText::new("▶")
@@ -8253,33 +8491,37 @@ impl DesktopApp {
                                                             )
                                                             .fill(Color32::TRANSPARENT)
                                                             .frame(false);
-                                                            if ui.add(play_btn).on_hover_text("Слушать снова").clicked() {
+                                                            let play_resp = ui.add(play_btn).on_hover_text("Слушать снова");
+                                                            if play_resp.clicked_by(egui::PointerButton::Primary) {
                                                                 play_history_idx = Some(real_idx);
                                                                 hist_btn_clicked = true;
                                                             }
+                                                            self.attach_track_menu(&play_resp, &tr, is_liked, None, None, &mut menu_res);
                                                         });
                                                     });
                                                 });
 
                                             // Клик по строке прошедшего трека (ЛКМ) включает его
-                                            if !hist_btn_clicked && row_resp.response.interact(egui::Sense::click()).clicked() {
+                                            if !hist_btn_clicked
+                                                && row_click.clicked_by(egui::PointerButton::Primary)
+                                            {
                                                 play_history_idx = Some(real_idx);
                                             }
 
-                                            row_resp.response.context_menu(|ui| {
-                                                let (lc, oa, _) = self.render_track_context_menu(ui, &tr, is_liked, None, None);
-                                                if lc {
-                                                    let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                            if menu_res.like {
+                                                let _ = self.player_cmd_tx.send(PlayerCommand::ToggleLike(tr.clone()));
+                                            }
+                                            if menu_res.album.is_some() {
+                                                self.selected_album = None;
+                                                self.collection_subtab = CollectionSubTab::Albums;
+                                                if let Some(alb_id) = menu_res.album {
+                                                    self.is_loading_details = true;
+                                                    let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
                                                 }
-                                                if oa.is_some() {
-                                                    self.selected_album = None;
-                                                    self.collection_subtab = CollectionSubTab::Albums;
-                                                    if let Some(alb_id) = oa {
-                                                        self.is_loading_details = true;
-                                                        let _ = self.player_cmd_tx.send(PlayerCommand::LoadAlbumDetails { album_id: alb_id });
-                                                    }
-                                                }
-                                            });
+                                            }
+                                            if let Some(art_id) = menu_res.artist {
+                                                self.open_artist(art_id);
+                                            }
                                         });
                                     }
                                 });
@@ -8817,6 +9059,362 @@ mod tests {
             .map(|a| a.id_string())
             .collect();
         assert_eq!(ids, vec!["7", "5", "6"], "порядок lastReleases сохраняется");
+    }
+
+    /// Регрессия на порядок регистрации кликов в строке трека: зона клика строки
+    /// регистрируется ДО содержимого, поэтому клик по имени исполнителя должен
+    /// открывать артиста (а не включать трек), клик по сердцу — ставить лайк,
+    /// а клик по пустому месту строки — включать трек.
+    #[test]
+    fn test_track_row_artist_link_wins_over_row_click() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default(), false);
+
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": 111_u64,
+            "title": "Test Title",
+            "durationMs": 180_000_u64,
+            "artists": [{ "id": 42_u64, "name": "Test Artist" }],
+            "albums": [{ "id": 7_u64, "title": "Test Album" }]
+        }))
+        .expect("Track должен десериализоваться");
+
+        let ctx = egui::Context::default();
+
+        // Один клик ЛКМ в точку (x, y): перемещение → нажатие → отпускание.
+        // Результаты накапливаем по кадрам: клик регистрируется на кадре отпускания.
+        let click_at = |app: &mut DesktopApp, x: f32, y: f32| -> (bool, bool, Option<u64>, Option<u64>) {
+            let pos = Pos2::new(x, y);
+            let mut acc = (false, false, None, None);
+            for step in 0..4 {
+                let events = match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    2 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 300.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = std::cell::RefCell::new((false, false, None, None));
+                let _ = ctx.run(input, |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        *out.borrow_mut() =
+                            app.render_track_row(ui, 0, &track, false, false, 240.0, 220.0, None);
+                    });
+                });
+                let r = *out.borrow();
+                acc.0 |= r.0;
+                acc.1 |= r.1;
+                if r.2.is_some() {
+                    acc.2 = r.2;
+                }
+                if r.3.is_some() {
+                    acc.3 = r.3;
+                }
+            }
+            acc
+        };
+
+        let mut artist_hits = 0_u32;
+        let mut like_hits = 0_u32;
+        let mut play_hits = 0_u32;
+        let mut y = 8.0_f32;
+        while y <= 36.0 {
+            let mut x = 4.0_f32;
+            while x <= 880.0 {
+                let (play, like, _album, artist) = click_at(&mut app, x, y);
+                if artist == Some(42) && !play {
+                    artist_hits += 1;
+                }
+                if like {
+                    like_hits += 1;
+                }
+                if play && !like && artist.is_none() {
+                    play_hits += 1;
+                }
+                x += 4.0;
+            }
+            y += 6.0;
+        }
+
+        assert!(
+            artist_hits > 0,
+            "клик по имени исполнителя должен открывать артиста, а не включать трек"
+        );
+        assert!(like_hits > 0, "клик по сердцу в строке трека должен ставить лайк");
+        assert!(
+            play_hits > 0,
+            "клик по пустому месту строки должен включать трек"
+        );
+    }
+
+    /// Пункт «Перейти к исполнителю» в контекстном меню трека должен возвращать id артиста.
+    #[test]
+    fn test_track_context_menu_opens_artist() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default(), false);
+
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": 111_u64,
+            "title": "Test Title",
+            "durationMs": 180_000_u64,
+            "artists": [{ "id": 42_u64, "name": "Test Artist" }],
+            "albums": [{ "id": 7_u64, "title": "Test Album" }]
+        }))
+        .expect("Track должен десериализоваться");
+
+        let ctx = egui::Context::default();
+
+        let click_at = |app: &mut DesktopApp, x: f32, y: f32| -> Option<u64> {
+            let pos = Pos2::new(x, y);
+            let mut artist = None;
+            for step in 0..4 {
+                let events = match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    2 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 700.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = std::cell::RefCell::new(None);
+                let _ = ctx.run(input, |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        let (_like, _album, artist_id, _remove) =
+                            app.render_track_context_menu(ui, &track, false, None, None);
+                        if artist_id.is_some() {
+                            *out.borrow_mut() = artist_id;
+                        }
+                    });
+                });
+                let r = *out.borrow();
+                if r.is_some() {
+                    artist = r;
+                }
+            }
+            artist
+        };
+
+        let mut found = None;
+        let mut y = 4.0_f32;
+        while y <= 600.0 && found.is_none() {
+            let mut x = 4.0_f32;
+            while x <= 460.0 {
+                if let Some(artist_id) = click_at(&mut app, x, y) {
+                    found = Some(artist_id);
+                    break;
+                }
+                x += 4.0;
+            }
+            y += 4.0;
+        }
+
+        assert_eq!(
+            found,
+            Some(42),
+            "в контекстном меню трека должен быть рабочий пункт «Перейти к исполнителю»"
+        );
+    }
+
+    /// Правый клик по строке трека не должен запускать трек (все действия — только по ЛКМ)
+    /// и должен открывать контекстное меню.
+    #[test]
+    fn test_track_row_secondary_click_opens_menu_without_play() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default(), false);
+
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": 111_u64,
+            "title": "Test Title",
+            "durationMs": 180_000_u64,
+            "artists": [{ "id": 42_u64, "name": "Test Artist" }],
+            "albums": [{ "id": 7_u64, "title": "Test Album" }]
+        }))
+        .expect("Track должен десериализоваться");
+
+        let ctx = egui::Context::default();
+
+        // Правый клик в точку (x, y). Возвращает (запустился ли трек, открылось ли меню).
+        let right_click_at = |app: &mut DesktopApp, x: f32, y: f32| -> (bool, bool) {
+            let pos = Pos2::new(x, y);
+            let mut play = false;
+            for step in 0..4 {
+                let events = match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    2 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 300.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = std::cell::RefCell::new((false, false, None, None));
+                let _ = ctx.run(input, |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        *out.borrow_mut() =
+                            app.render_track_row(ui, 0, &track, false, false, 240.0, 220.0, None);
+                    });
+                });
+                play |= out.borrow().0;
+            }
+            (play, ctx.is_context_menu_open())
+        };
+
+        let mut plays = 0_u32;
+        let mut menu_opens = 0_u32;
+        for y in [12.0_f32, 19.0, 26.0] {
+            let mut x = 4.0_f32;
+            while x <= 880.0 {
+                let (play, menu_open) = right_click_at(&mut app, x, y);
+                if play {
+                    plays += 1;
+                }
+                if menu_open {
+                    menu_opens += 1;
+                }
+                x += 8.0;
+            }
+        }
+
+        assert_eq!(plays, 0, "правый клик по строке не должен включать трек");
+        assert!(menu_opens > 0, "правый клик по строке должен открывать контекстное меню");
+    }
+
+    /// Регрессия для панели очереди: клик по «✕» удаляет трек из очереди, а не запускает его,
+    /// клик по строке — включает. Обе кнопки были нерабочими из-за порядка регистрации кликов.
+    #[test]
+    fn test_queue_row_buttons_work() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = DesktopApp::new(tx, erx, 0.5, true, Default::default(), false);
+        while rx.try_recv().is_ok() {}
+
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": 111_u64,
+            "title": "Test Title",
+            "durationMs": 180_000_u64,
+            "artists": [{ "id": 42_u64, "name": "Test Artist" }],
+            "albums": [{ "id": 7_u64, "title": "Test Album" }]
+        }))
+        .expect("Track должен десериализоваться");
+        app.queue_tracks = vec![track];
+        app.queue_subtab = QueueSubTab::Queue;
+        app.is_queue_open = true;
+
+        let ctx = egui::Context::default();
+
+        let click_at = |app: &mut DesktopApp,
+                        rx: &mut tokio::sync::mpsc::UnboundedReceiver<PlayerCommand>,
+                        x: f32,
+                        y: f32|
+         -> (bool, bool) {
+            let pos = Pos2::new(x, y);
+            for step in 0..4 {
+                let events = match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    2 => vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |egui_ctx| app.render_queue_panel(egui_ctx));
+            }
+            let mut removed = false;
+            let mut played = false;
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    PlayerCommand::RemoveFromQueue(_) => removed = true,
+                    PlayerCommand::PlayQueueIndex(_) => played = true,
+                    _ => {}
+                }
+            }
+            (removed, played)
+        };
+
+        let mut removed_hits = 0_u32;
+        let mut played_hits = 0_u32;
+        let mut both_hits = 0_u32;
+        let mut y = 80.0_f32;
+        while y <= 520.0 {
+            let mut x = 620.0_f32;
+            while x <= 796.0 {
+                let (removed, played) = click_at(&mut app, &mut rx, x, y);
+                if removed {
+                    removed_hits += 1;
+                }
+                if played {
+                    played_hits += 1;
+                }
+                if removed && played {
+                    both_hits += 1;
+                }
+                x += 4.0;
+            }
+            y += 8.0;
+        }
+
+        assert!(removed_hits > 0, "клик по «✕» в очереди должен удалять трек (RemoveFromQueue)");
+        assert!(played_hits > 0, "клик по строке очереди должен включать трек (PlayQueueIndex)");
+        assert_eq!(both_hits, 0, "клик по «✕» не должен одновременно запускать трек");
     }
 }
 
