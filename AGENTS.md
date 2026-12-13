@@ -44,4 +44,11 @@
 - Уведомления — `org.freedesktop.Notifications` через zbus, из `PlayerService`, режим `notifications_mode` (`off`/`when_focused_out`/`always`); отправка в отдельной задаче с таймаутом.
 - Выход из трея и закрытие окна — `libc::_exit(0)` на Linux: `std::process::exit` зависает на очистке stdio, а teardown EGL на Wayland гонится с потоком `smithay-clipboard` и даёт SEGV. `_exit` не запускает `Drop`, поэтому `instance.sock` остаётся (безвредно).
 
+## Память кодинга
+
+- Состояние работы: [BACKLOG.md](BACKLOG.md) — краткая проекция; источник «что дальше» — существующий план проекта (`ROADMAP.md`/`SPEC.md`/`tasks/`), при расхождении приоритет у него.
+- Разобранные уроки и грабли: [knowledge/INDEX.md](knowledge/INDEX.md).
+- Кросс-проектные уроки — в хабе `vibecoding-memory` (рядом с корнем воркспейса `vibecoding/`; на другой машине путь может отличаться).
+- Хаба нет или путь не разрешается — пропустить молча, работать по проектным файлам.
+
 ## Документация проекта: см. [INDEX.md](INDEX.md)
